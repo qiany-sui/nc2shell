@@ -63,7 +63,9 @@ final class TransferConflictPrompt {
     }
 
     private static func presentAlert(_ server: String, _ conflict: TransferConflict, reply: @escaping Reply) -> () -> Void {
-        guard var window = NSApp.mainWindow ?? NSApp.keyWindow else {
+        // Finder 或系统授权框持有焦点时，工作区仍可承载弹窗，但 mainWindow 和 keyWindow 都可能为空。
+        let workspaceWindow = NSApp.windows.first { $0.delegate is AppDelegate }
+        guard var window = workspaceWindow ?? NSApp.mainWindow ?? NSApp.keyWindow else {
             reply(.cancel, false); return {}
         }
         while let parent = window.sheetParent { window = parent }

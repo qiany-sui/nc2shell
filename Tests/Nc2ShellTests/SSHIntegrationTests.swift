@@ -267,6 +267,58 @@ final class SSHIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testDroppedFileConflictOffersChoicesOnUnfocusedWorkspaceWindow() async throws {
+        let fixture = try fixture(), session = session(fixture)
+        session.start()
+        defer { session.disconnect() }
+        try await eventually { session.files.canTransfer }
+        let base = URL(fileURLWithPath: fixture.directory)
+        let sources = base.appendingPathComponent("conflict-drop-\(UUID())")
+        try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: false)
+        let name = "background-\(UUID())"
+        let source = sources.appendingPathComponent(name + ".txt")
+        let target = base.appendingPathComponent(name + ".txt")
+        let duplicate = base.appendingPathComponent(name + " (2).txt")
+        try Data("new".utf8).write(to: source)
+        try Data("old".utf8).write(to: target)
+
+        let owner = AppDelegate()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.delegate = owner
+        window.orderFront(nil)
+        defer { window.delegate = nil; window.close(); withExtendedLifetime(owner) {} }
+        XCTAssertTrue(window.isVisible)
+        XCTAssertNil(NSApp.mainWindow)
+        XCTAssertNil(NSApp.keyWindow)
+
+        func buttons(in view: NSView) -> [NSButton] {
+            if let button = view as? NSButton { return [button] }
+            return view.subviews.flatMap { buttons(in: $0) }
+        }
+        for title in ["取消本批", "跳过", "保留两份", "覆盖"] {
+            let previousID = session.files.transferItems.last?.id
+            XCTAssertTrue(session.files.uploadDroppedItems([fileDropProvider(source)]))
+            try await eventually {
+                let item = session.files.transferItems.last
+                return window.attachedSheet != nil || (item?.id != previousID && item?.state.isFinished == true)
+            }
+            let sheet = try XCTUnwrap(window.attachedSheet, "拖入同名文件后应在工作区等待用户选择")
+            XCTAssertEqual(try String(contentsOf: target), "old")
+            let content = try XCTUnwrap(sheet.contentView)
+            let button = try XCTUnwrap(buttons(in: content).first { $0.title == title })
+            button.performClick(nil)
+            try await eventually {
+                window.attachedSheet == nil && session.files.transferItems.last?.state.isFinished == true && session.files.canTransfer
+            }
+            XCTAssertEqual(session.files.transferItems.last?.state, title == "取消本批" ? .cancelled : .completed)
+            XCTAssertEqual(try String(contentsOf: target), title == "覆盖" ? "new" : "old")
+            if title == "保留两份" { XCTAssertEqual(try String(contentsOf: duplicate), "new") }
+        }
+    }
+
+    @MainActor
     func testDropLoadingRejectsChangedDirectoryAndCannotSurviveReconnect() async throws {
         let fixture = try fixture(), session = session(fixture)
         session.start()

@@ -41,7 +41,7 @@ struct ContentView: View {
                 Button { showTransfers.toggle() } label: { Image(systemName: "arrow.up.arrow.down") }
                     .buttonStyle(WorkspaceIconButton())
                     .accessibilityLabel("传输管理")
-                Text("0.12.27").font(.system(size: 11)).foregroundStyle(WorkspaceAppearance.secondary)
+                Text("0.12.28").font(.system(size: 11)).foregroundStyle(WorkspaceAppearance.secondary)
             }.font(.system(size: 13)).foregroundStyle(WorkspaceAppearance.secondary)
                 .padding(.horizontal, 18).frame(height: 42).background(WorkspaceAppearance.panel)
         }

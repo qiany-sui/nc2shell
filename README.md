@@ -6,7 +6,7 @@
 
 界面使用 SwiftUI + AppKit，终端基于 SwiftTerm 1.18.0，SSH 使用系统 `/usr/bin/ssh`。文件传输通过已认证的 SSH 连接使用 SFTP，不需要再次登录。
 
-当前代码版本：**0.12.20 / build 39**。运行要求 **macOS 14 或更新版本**，目前交付和验证以 **Apple Silicon** 为准。应用采用本机 ad-hoc 签名，尚未经过 Apple 公证；项目采用 [MIT 许可证](LICENSE)。
+当前代码版本：**0.12.28 / build 47**。运行要求 **macOS 14 或更新版本**，目前交付和验证以 **Apple Silicon** 为准。应用采用本机 ad-hoc 签名，尚未经过 Apple 公证；项目采用 [MIT 许可证](LICENSE)。
 
 ## 功能
 
