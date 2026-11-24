@@ -9,7 +9,8 @@ final class RemoteDownloadPromise: NSFilePromiseProvider, NSFilePromiseProviderD
 
     init(file: RemoteFile, directory: String, connectionID: UUID, model: RemoteFilesModel) {
         self.file = file
-        batch = RemoteDownloadBatch(directory: directory, connectionID: connectionID, model: model, count: 1, allowRootRename: false)
+        batch = RemoteDownloadBatch(directory: directory, connectionID: connectionID, locationRevision: model.locationRevision,
+                                    model: model, count: 1, allowRootRename: false)
         super.init()
         fileType = file.kind == .directory ? UTType.folder.identifier : UTType.data.identifier
         // 系统持有提供者直到承诺兑现；委托使用自身，避免列表刷新后弱委托失效。
@@ -20,7 +21,11 @@ final class RemoteDownloadPromise: NSFilePromiseProvider, NSFilePromiseProviderD
 
     static func group(_ promises: [RemoteDownloadPromise]) {
         guard let first = promises.first, let model = first.batch.model else { return }
-        let batch = RemoteDownloadBatch(directory: first.batch.directory, connectionID: first.batch.connectionID, model: model, count: promises.count, allowRootRename: false)
+        let revision = first.batch.locationRevision
+        // AppKit 分别请求各行的承诺，归组时不能把旧目录列表的承诺并入新批次。
+        guard promises.allSatisfy({ $0.batch.locationRevision == revision }) else { return }
+        let batch = RemoteDownloadBatch(directory: first.batch.directory, connectionID: first.batch.connectionID, locationRevision: revision,
+                                        model: model, count: promises.count, allowRootRename: false)
         for promise in promises { promise.batch = batch }
     }
 

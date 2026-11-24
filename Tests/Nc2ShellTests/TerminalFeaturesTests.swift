@@ -23,8 +23,9 @@ private final class PaletteReplyCapture: TerminalViewDelegate {
 private final class TerminalInputCapture: TerminalViewDelegate {
     var bytes: [UInt8] = []
     var displayUpdates = 0
+    var sizes: [NSSize] = []
     func send(source: TerminalView, data: ArraySlice<UInt8>) { bytes += data }
-    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) { sizes.append(NSSize(width: newCols, height: newRows)) }
     func setTerminalTitle(source: TerminalView, title: String) {}
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     func scrolled(source: TerminalView, position: Double) {}
@@ -369,6 +370,101 @@ final class TerminalFeaturesTests: XCTestCase {
     }
 
     @MainActor
+    func testFontChangeResizesAttachedTerminalWithoutResettingNormalScreenState() throws {
+        _ = NSApplication.shared
+        let session = TerminalSession(profile: .init(name: "Font", host: "example.test"), directoryBookmarks: makeTestDirectoryBookmarks())
+        let view = session.terminal, screen = view.getTerminal(), capture = TerminalInputCapture()
+        let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(view)
+        defer { view.removeFromSuperview(); window.close() }
+        view.terminalDelegate = capture
+        let frame = view.frame, oldRows = screen.rows, oldCols = screen.cols
+
+        view.feed(text: "HISTORY_MARKER\r\n" + String(repeating: "line\r\n", count: 80))
+        view.feed(text: "\u{1b}[2J\u{1b}[?1h\u{1b}[2;6r\u{1b}[4;5H\u{1b}[1;31m\u{1b}7R")
+        let redBold = try XCTUnwrap(screen.getCharData(col: 4, row: 3)?.attribute)
+        XCTAssertEqual(redBold.fg, .ansi256(code: 1))
+        XCTAssertTrue(redBold.style.contains(.bold))
+
+        session.changeFontSize(by: 4)
+
+        XCTAssertTrue(session.terminal === view && view.window === window)
+        XCTAssertEqual(view.frame, frame)
+        XCTAssertLessThan(screen.rows, oldRows)
+        XCTAssertLessThan(screen.cols, oldCols)
+        XCTAssertEqual(capture.sizes, [NSSize(width: screen.cols, height: screen.rows)])
+        XCTAssertTrue(capture.bytes.isEmpty, "字号操作不应发送终端输入")
+        XCTAssertTrue(screen.applicationCursor)
+        XCTAssertEqual(screen.buffer.scrollTop, 1)
+        XCTAssertEqual(screen.buffer.scrollBottom, 5)
+        XCTAssertTrue(String(decoding: screen.getBufferAsData(), as: UTF8.self).contains("HISTORY_MARKER"))
+        view.feed(text: "S")
+        XCTAssertEqual(screen.getCharData(col: 5, row: 3)?.attribute, redBold, "新输出应沿用当前 SGR")
+        view.feed(text: "\u{1b}[0m\u{1b}[1;1H\u{1b}8T")
+        XCTAssertEqual(screen.getCharacter(col: 4, row: 3), "T", "应恢复到之前保存的光标位置")
+        XCTAssertEqual(screen.getCharData(col: 4, row: 3)?.attribute, redBold, "应恢复保存光标时的 SGR")
+    }
+
+    @MainActor
+    func testFontPreferencesAndResetPreserveAlternateScreenAndSavedNormalCursor() throws {
+        let session = TerminalSession(profile: .init(name: "Alternate", host: "example.test"), directoryBookmarks: makeTestDirectoryBookmarks())
+        let view = session.terminal, screen = view.getTerminal()
+        view.feed(text: "PRIMARY\u{1b}[2;7r\u{1b}[3;4H\u{1b}[32m\u{1b}[?1049h\u{1b}[?1h\u{1b}[3;8r\u{1b}[4;5H\u{1b}[1;35m\u{1b}7A")
+        let magentaBold = try XCTUnwrap(screen.getCharData(col: 4, row: 3)?.attribute)
+        var preferences = TerminalPreferences()
+        preferences.fontSize = 22
+        session.applyPreferences(preferences)
+        session.changeFontSize(by: -2)
+        session.resetFontSize()
+
+        XCTAssertEqual(view.font.pointSize, 22)
+        XCTAssertTrue(screen.isCurrentBufferAlternate)
+        XCTAssertTrue(screen.applicationCursor)
+        XCTAssertEqual(screen.buffer.scrollTop, 2)
+        XCTAssertEqual(screen.buffer.scrollBottom, 7)
+        XCTAssertEqual(screen.getCharacter(col: 4, row: 3), "A")
+        view.feed(text: "B\u{1b}[0m\u{1b}[1;1H\u{1b}8C")
+        XCTAssertEqual(screen.getCharData(col: 5, row: 3)?.attribute, magentaBold)
+        XCTAssertEqual(screen.getCharacter(col: 4, row: 3), "C")
+        XCTAssertEqual(screen.getCharData(col: 4, row: 3)?.attribute, magentaBold)
+        view.feed(text: "\u{1b}[?1049lP")
+        XCTAssertFalse(screen.isCurrentBufferAlternate)
+        XCTAssertEqual(screen.buffer.scrollTop, 1)
+        XCTAssertEqual(screen.buffer.scrollBottom, 6)
+        XCTAssertEqual(screen.getCharacter(col: 0, row: 0), "P")
+        XCTAssertEqual(screen.getCharacter(col: 3, row: 2), "P")
+        XCTAssertEqual(screen.getCharData(col: 3, row: 2)?.attribute.fg, .ansi256(code: 2))
+    }
+
+    @MainActor
+    func testFontSizeLimitsAndUnchangedResetDoNotResizeOrClearSelection() {
+        let session = TerminalSession(profile: .init(name: "Font limits", host: "example.test"), directoryBookmarks: makeTestDirectoryBookmarks())
+        let view = session.terminal, screen = view.getTerminal(), capture = TerminalInputCapture()
+        view.terminalDelegate = capture
+        for (amount, limit) in [(100.0, 28.0), (-100.0, 10.0)] {
+            session.changeFontSize(by: amount)
+            XCTAssertEqual(view.font.pointSize, limit)
+            XCTAssertEqual(screen.buffer.scrollTop, 0)
+            XCTAssertEqual(screen.buffer.scrollBottom, screen.rows - 1)
+            view.feed(text: "\u{1b}[?1hSELECTED")
+            view.selection.select(row: 0)
+            capture.sizes.removeAll()
+            session.changeFontSize(by: amount)
+            XCTAssertEqual(view.font.pointSize, limit)
+            XCTAssertTrue(capture.sizes.isEmpty)
+            XCTAssertTrue(view.selectionActive)
+            XCTAssertTrue(screen.applicationCursor)
+        }
+        session.resetFontSize()
+        view.selection.select(row: 0)
+        capture.sizes.removeAll()
+        session.resetFontSize()
+        XCTAssertTrue(capture.sizes.isEmpty)
+        XCTAssertTrue(view.selectionActive)
+    }
+
+    @MainActor
     func testMidnightBlueAppliesAcrossThemesAndResizingWithoutResettingUnchangedPreferences() throws {
         let session = TerminalSession(profile: .init(name: "Palette", host: "example.test"), directoryBookmarks: self.makeTestDirectoryBookmarks())
         let terminal = session.terminal
@@ -405,8 +501,7 @@ final class TerminalFeaturesTests: XCTestCase {
         XCTAssertEqual(try sink.color(4, in: terminal), remoteOverride)
         preferences.fontSize = 20
         session.applyPreferences(preferences)
-        // SwiftTerm改变字号会softReset；恢复的默认蓝色必须仍是当前主题。
-        XCTAssertEqual(try sink.color(4, in: terminal), blue)
+        XCTAssertEqual(try sink.color(4, in: terminal), remoteOverride, "只调整字号不应重置远端色板")
         let next = TerminalSession(profile: .init(name: "Next", host: "example.test"), directoryBookmarks: self.makeTestDirectoryBookmarks())
         next.terminal.terminalDelegate = sink
         XCTAssertEqual(try sink.color(4, in: next.terminal), blue)

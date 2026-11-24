@@ -52,6 +52,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, @preconcu
     private let argumentBuilder: (ConnectionProfile, String) throws -> [String]
     private let askpassExecutable: URL
     private let credentials: ConnectionCredentials
+    // 保存配置时只更新下次启动的策略，当前连接继续使用已经创建的 broker。
+    var usesStoredPassword: Bool
     var temporaryPassword: String?
     private var passwordBroker: SSHPasswordBroker?
     private var usingProvidedPassword = false
@@ -82,6 +84,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, @preconcu
         self.outputHasEnded = outputHasEnded
         self.askpassExecutable = askpassExecutable ?? Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
         self.credentials = credentials
+        usesStoredPassword = profile.rememberPassword
         terminal = Self.makeTerminal(fontSize: 18)
         super.init()
         configureTerminal()
@@ -121,7 +124,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, @preconcu
             directoryToken = "nc2-\(UUID().uuidString.lowercased()).invalid"
             let controlPath = directory.appendingPathComponent("s").path
             // 初始化属于 SSH 的远端启动命令，不向密码提示或交互 Shell 投递输入。
-            usingProvidedPassword = (profile.rememberPassword || temporaryPassword != nil) && requestedRememberedPassword
+            usingProvidedPassword = (usesStoredPassword || temporaryPassword != nil) && requestedRememberedPassword
             let authentication = usingProvidedPassword ? SSHCommand.rememberedPasswordOptions : []
             let automaticOptions = automatic ? SSHCommand.automaticReconnectOptions(usingRememberedPassword: usingProvidedPassword) : []
             let arguments = automaticOptions + authentication + ["-o", "RemoteCommand=none"] + (try argumentBuilder(profile, controlPath)) + [ShellIntegration.bootstrapCommand(token: directoryToken)]
@@ -430,13 +433,17 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, @preconcu
     }
 
     func changeFontSize(by amount: CGFloat) {
-        fontSize = min(28, max(10, fontSize + amount))
-        terminal.font = .monospacedSystemFont(ofSize: fontSize, weight: .light)
+        setFontSize(min(28, max(10, fontSize + amount)))
     }
 
     func resetFontSize() {
-        fontSize = defaultFontSize
-        terminal.font = .monospacedSystemFont(ofSize: fontSize, weight: .light)
+        setFontSize(defaultFontSize)
+    }
+
+    private func setFontSize(_ size: CGFloat) {
+        guard fontSize != size else { return }
+        fontSize = size
+        terminal.setFontPreservingState(.monospacedSystemFont(ofSize: size, weight: .light))
     }
 
     func applyPreferences(_ preferences: TerminalPreferences) {
@@ -573,7 +580,41 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, @preconcu
 
 final class SessionTerminalView: TerminalView {
     private var preferredScrollbackLines: Int?
+    private var updatingFontMetrics = false
+    private weak var normalBuffer: Buffer?
+    private weak var alternateBuffer: Buffer?
     var onScrollbackReduced: (() -> Void)?
+
+    override var frame: NSRect {
+        get { updatingFontMetrics ? .zero : super.frame }
+        set { super.frame = newValue }
+    }
+
+    func setFontPreservingState(_ newFont: NSFont) {
+        let size = frame.size
+        let screen = getTerminal()
+        let inactiveBuffer = screen.isCurrentBufferAlternate ? normalBuffer : alternateBuffer
+        let scrollRegions = [screen.buffer, inactiveBuffer].compactMap { buffer -> (Buffer, Int, Int)? in
+            guard let buffer, buffer.scrollTop != 0 || buffer.scrollBottom != screen.rows - 1 else { return nil }
+            return (buffer, buffer.scrollTop, buffer.scrollBottom)
+        }
+        // SwiftTerm 1.18 的 font setter 仅在 frame 非零时走会触发 softReset 的 resize。
+        // 同步计算字形尺寸时跳过它，保持 AppKit 实际布局，再走普通窗口的尺寸更新路径。
+        do {
+            updatingFontMetrics = true
+            defer { updatingFontMetrics = false }
+            font = newFont
+        }
+        guard size.width > 0, size.height > 0 else { return }
+        super.setFrameSize(size)
+        // 普通 resize 会重置滚动区域；仅保留新高度下仍有效的自定义区域。
+        for (buffer, top, oldBottom) in scrollRegions {
+            let bottom = min(oldBottom, screen.rows - 1)
+            guard top < bottom else { continue }
+            buffer.scrollTop = top
+            buffer.scrollBottom = bottom
+        }
+    }
 
     func setScrollback(_ lines: Int) {
         preferredScrollbackLines = lines
@@ -581,6 +622,8 @@ final class SessionTerminalView: TerminalView {
     }
 
     override func bufferActivated(source: Terminal) {
+        if source.isCurrentBufferAlternate { alternateBuffer = source.buffer }
+        else { normalBuffer = source.buffer }
         if let lines = preferredScrollbackLines, !source.isCurrentBufferAlternate, source.options.scrollback != lines {
             // SwiftTerm 裁剪会把屏幕相对 savedY 当成历史行号递减；保留它，避免光标恢复后覆盖新输出。
             // 备用屏幕期间延后调整，返回普通屏幕后才可安全访问对应的光标状态。

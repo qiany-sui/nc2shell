@@ -47,6 +47,121 @@ final class SavedPasswordIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testSwitchingToSSHDefaultsUpdatesExistingSessionsAndNewSplitAfterSave() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let credentials = InMemorySavedPasswordCredentials()
+        let model = configurationOnlyModel(root: root, credentials: credentials)
+        let profile = ConnectionProfile(name: "Saved password", host: "127.0.0.1", username: "fixture", rememberPassword: true)
+        let other = ConnectionProfile(name: "Other", host: profile.host, username: profile.username, rememberPassword: true)
+        model.save(profile, password: UUID().uuidString)
+        model.save(other, password: UUID().uuidString)
+        XCTAssertNil(model.errorMessage)
+        let existing = model.connect(profile)
+        let unrelated = model.connect(other)
+        defer { model.sessions.forEach { $0.disconnect() } }
+        try await assertPasswordPromptLimit(1, for: existing)
+        try await assertPasswordPromptLimit(1, for: unrelated)
+
+        let submission = ConnectionAuthenticationChoice.sshDefaults.submission(profile: profile, password: "")
+        let file = root.appendingPathComponent("connections.json")
+        let original = try Data(contentsOf: file)
+        try Data("corrupt".utf8).write(to: file)
+        model.save(submission.profile, clearTemporaryPassword: submission.clearTemporaryPassword)
+        XCTAssertNotNil(model.errorMessage)
+        existing.start()
+        try await assertPasswordPromptLimit(1, for: existing)
+
+        try original.write(to: file)
+        model.errorMessage = nil
+        model.save(submission.profile, clearTemporaryPassword: submission.clearTemporaryPassword)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNil(try credentials.password(for: profile))
+        existing.start()
+        try await assertPasswordPromptLimit(7, for: existing)
+        unrelated.start()
+        try await assertPasswordPromptLimit(1, for: unrelated)
+        model.focus(existing.id, requestResponder: false)
+        let split = try XCTUnwrap(model.split())
+        try await assertPasswordPromptLimit(7, for: split)
+    }
+
+    @MainActor
+    func testUncheckingRememberPasswordWithoutReplacementClearsEarlierSessionPassword() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let credentials = InMemorySavedPasswordCredentials()
+        let model = configurationOnlyModel(root: root, credentials: credentials)
+        var profile = ConnectionProfile(name: "Password storage", host: "127.0.0.1", username: "fixture")
+        model.save(profile, password: UUID().uuidString)
+        let existing = model.connect(profile)
+        defer { model.sessions.forEach { $0.disconnect() } }
+        try await assertPasswordPromptLimit(1, for: existing)
+
+        profile.rememberPassword = true
+        model.save(profile, password: UUID().uuidString)
+        XCTAssertNil(model.errorMessage)
+        profile.rememberPassword = false
+        model.save(profile)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNil(try credentials.password(for: profile))
+        existing.start()
+        try await assertPasswordPromptLimit(7, for: existing)
+    }
+
+    @MainActor
+    private func configurationOnlyModel(root: URL, credentials: ConnectionCredentials) -> AppModel {
+        AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                 settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
+                 credentials: credentials, sessionFactory: { profile in
+            // -G 输出实际生效的 SSH 参数后退出。此处只需要一个有签名的文件来初始化 broker。
+            TerminalSession(profile: profile, askpassExecutable: URL(fileURLWithPath: "/usr/bin/ssh"),
+                            credentials: credentials, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, _ in
+                ["-G", "-F", "/dev/null", "-o", "NumberOfPasswordPrompts=7", "--", profile.destination]
+            }
+        })
+    }
+
+    @MainActor
+    private func assertPasswordPromptLimit(_ limit: Int, for session: TerminalSession,
+                                           file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await eventually(timeout: 5) { !session.isRunning }
+        XCTAssertEqual(session.state, .disconnected, session.statusText, file: file, line: line)
+        let setting = output(session).split(whereSeparator: \.isNewline).first { $0.hasPrefix("numberofpasswordprompts ") }
+        XCTAssertEqual(setting.map(String.init), "numberofpasswordprompts \(limit)", file: file, line: line)
+    }
+
+    @MainActor
+    func testExistingRememberedPasswordSessionCanReconnectManuallyAfterSwitchingToSSHDefaults() async throws {
+        let fixture = try fixture()
+        let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("ssh-defaults-reconnect-\(UUID())")
+        let credentials = KeychainCredentials()
+        let profile = ConnectionProfile(name: "SSH defaults reconnect", host: "127.0.0.1", port: fixture.port,
+                                        username: "password-test", rememberPassword: true)
+        defer { try? credentials.setPassword(nil, for: profile) }
+        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
+                             credentials: credentials, sessionFactory: { self.session(fixture, profile: $0) })
+        defer { model.sessions.forEach { $0.disconnect() } }
+        model.save(profile, password: fixture.password)
+        XCTAssertNil(model.errorMessage)
+        let existing = model.connect(profile)
+        try await eventually(timeout: 5) { existing.state == .connected }
+        existing.disconnect()
+        try await eventually { !existing.isRunning }
+
+        let submission = ConnectionAuthenticationChoice.sshDefaults.submission(profile: profile, password: "")
+        model.save(submission.profile, clearTemporaryPassword: submission.clearTemporaryPassword)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNil(try credentials.password(for: profile))
+        existing.start()
+        try await eventually(timeout: 5) { self.output(existing).contains("password:") || !existing.isRunning }
+        XCTAssertEqual(existing.state, .connecting, existing.statusText)
+        existing.terminal.send(txt: fixture.password + "\r")
+        try await eventually(timeout: 5) { existing.state == .connected }
+    }
+
+    @MainActor
     func testEditorPasswordLogsInReconnectsAndSplitsWithoutPersistence() async throws {
         let fixture = try fixture()
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("temporary-password-\(UUID())")
@@ -479,6 +594,17 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 private struct NoKeychainCredentials: ConnectionCredentials {
     func password(for profile: ConnectionProfile) throws -> String? { throw ProfileError("临时密码不应读取钥匙串") }
     func setPassword(_ password: String?, for profile: ConnectionProfile) throws { throw ProfileError("临时密码不应写入钥匙串") }
+}
+
+private final class InMemorySavedPasswordCredentials: ConnectionCredentials {
+    private var values: [String: String] = [:]
+
+    private func key(_ profile: ConnectionProfile) -> String {
+        "\(profile.id)|\(profile.host)|\(profile.port)|\(profile.username)"
+    }
+
+    func password(for profile: ConnectionProfile) throws -> String? { values[key(profile)] }
+    func setPassword(_ password: String?, for profile: ConnectionProfile) throws { values[key(profile)] = password }
 }
 
 private final class CountingKeychainCredentials: ConnectionCredentials {

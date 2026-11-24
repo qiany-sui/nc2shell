@@ -99,7 +99,6 @@ struct WorkspaceWindowChrome: NSViewRepresentable {
 
     private final class ChromeView: NSView {
         private var windowObservers: [NSObjectProtocol] = []
-
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             windowObservers.forEach(NotificationCenter.default.removeObserver)
@@ -139,6 +138,21 @@ struct WorkspaceWindowChrome: NSViewRepresentable {
         }
 
         deinit { windowObservers.forEach(NotificationCenter.default.removeObserver) }
+    }
+}
+
+/// 显式占据标题栏空白区域，避免 SwiftUI 背景视图收不到鼠标事件。
+struct WorkspaceTitlebarArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { DragView() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class DragView: NSView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            guard let window, !window.styleMask.contains(.fullScreen) else { return }
+            if event.clickCount == 2 { window.zoom(nil) }
+            else { window.performDrag(with: event) }
+        }
     }
 }
 

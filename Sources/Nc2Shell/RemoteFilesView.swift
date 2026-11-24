@@ -71,7 +71,7 @@ struct RemoteFilesView: View {
                     HStack(spacing: 2) {
                         TextField("远程路径", text: $pathInput).textFieldStyle(.plain)
                             .font(.system(size: 14, weight: .regular)).onSubmit {
-                                if !pathInput.isEmpty { submittedPath = pathInput; model.browse(pathInput) }
+                                if !pathInput.isEmpty, model.browse(pathInput) { submittedPath = pathInput }
                             }
                             .focused($pathFocused)
                             .onExitCommand {
@@ -420,9 +420,16 @@ struct RemoteFilesView: View {
         let directory = model.path, connectionID = model.connectionID, revision = model.locationRevision
         let alert = NSAlert(); alert.alertStyle = .warning
         alert.messageText = "永久删除 \(selected.count) 项？"
-        let names = selected.prefix(8).map { String(reflecting: $0.name) }.joined(separator: "\n")
-        let more = selected.count > 8 ? "\n另有 \(selected.count - 8) 项" : ""
-        alert.informativeText = "服务器：\(session.profile.destination)\n目录：\(directory)\n\n\(names)\(more)\n\n文件夹及其全部内容将被永久删除，不进入废纸篓，无法撤销。"
+        alert.informativeText = "服务器：\(session.profile.destination)\n文件夹及其全部内容将被永久删除，不进入废纸篓，无法撤销。"
+        let list = NSTextView.scrollableTextView()
+        list.frame = NSRect(x: 0, y: 0, width: 420, height: 160)
+        list.borderType = .bezelBorder
+        guard let paths = list.documentView as? NSTextView else { return }
+        paths.isEditable = false
+        paths.setAccessibilityLabel("待删除的完整路径")
+        paths.textContainer?.lineBreakMode = .byCharWrapping
+        paths.string = selected.map { String(reflecting: RemoteFile.join(directory, $0.name)) }.joined(separator: "\n")
+        alert.accessoryView = list
         // 默认回车取消，只有明确点击永久删除才执行。
         alert.addButton(withTitle: "取消")
         let delete = alert.addButton(withTitle: "永久删除")
@@ -430,6 +437,8 @@ struct RemoteFilesView: View {
         alert.beginSheetModal(for: window) { response in
             if response == .alertSecondButtonReturn { model.delete(selected, expectedPath: directory, connectionID: connectionID, revision: revision) }
         }
+        // AppKit 显示弹窗时会聚焦可选择的路径文本，初始回车应交给窗口的默认取消按钮。
+        alert.window.makeFirstResponder(nil)
     }
 
     private func download(_ selected: [RemoteFile]) {

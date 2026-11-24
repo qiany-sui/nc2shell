@@ -137,24 +137,30 @@ final class AppModel: ObservableObject {
                 }
             } else { try store.save(updated) }
             // 配置保存成功才提交内存密码；换账户不能沿用旧凭据，明文永不进入连接 JSON。
-            if clearTemporaryPassword {
+            let sameAccountSessions = sessions.filter { $0.profile.hasSameCredentialAccount(as: profile) }
+            for session in sameAccountSessions {
+                session.usesStoredPassword = profile.rememberPassword
+            }
+            let removedStoredPassword = !profile.rememberPassword && previous?.rememberPassword == true
+                && previous?.hasSameCredentialAccount(as: profile) == true
+            if clearTemporaryPassword || (removedStoredPassword && !replacingPassword) {
                 temporaryPasswords[profile.id] = nil
-                // 显式改用 SSH 默认配置后，旧标签的下次重连也不能复用已移除的临时密码。
-                for session in sessions where session.profile.hasSameCredentialAccount(as: profile) {
+                // 旧临时密码标签可能持有后来保存的密码副本；移除后下次重连也要清除。
+                for session in sameAccountSessions {
                     session.temporaryPassword = nil
                 }
             } else if profile.rememberPassword {
                 temporaryPasswords[profile.id] = nil
                 if replacingPassword, let password {
-                    // 旧临时密码标签仍按原认证方式重连，不能让其快照遮蔽新保存的密码。
-                    for session in sessions where session.profile.hasSameCredentialAccount(as: profile) && session.temporaryPassword != nil {
+                    // 旧临时密码标签仍持有密码副本，下次重连也要使用新值。
+                    for session in sameAccountSessions where session.temporaryPassword != nil {
                         session.temporaryPassword = password
                     }
                 }
             } else if replacingPassword, let password {
                 temporaryPasswords[profile.id] = (profile, password)
                 // 修正密码后，原账户的旧标签下次重连也应使用新值；在途认证仍持有自己的快照。
-                for session in sessions where session.profile.hasSameCredentialAccount(as: profile) {
+                for session in sameAccountSessions {
                     session.temporaryPassword = password
                 }
             } else if temporaryPasswords[profile.id]?.profile.hasSameCredentialAccount(as: profile) != true {
@@ -202,7 +208,11 @@ final class AppModel: ObservableObject {
 
     private func makeSession(_ profile: ConnectionProfile) -> TerminalSession {
         let session = sessionFactory(profile)
-        if !profile.rememberPassword, let saved = temporaryPasswords[profile.id], saved.profile.hasSameCredentialAccount(as: profile) {
+        // 从旧窗格分屏时仍复用连接快照，认证策略跟随同账户的当前配置。
+        if let current = profiles.first(where: { $0.hasSameCredentialAccount(as: profile) }) {
+            session.usesStoredPassword = current.rememberPassword
+        }
+        if !session.usesStoredPassword, let saved = temporaryPasswords[profile.id], saved.profile.hasSameCredentialAccount(as: profile) {
             session.temporaryPassword = saved.password
         }
         if let recovery { session.files.configureRecovery(recovery, profile: profile) }

@@ -86,6 +86,66 @@ final class NavigationIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testRelativeBrowsePreservesSpacesAndLetsServerResolveParentComponents() async throws {
+        let (session, model, root) = try await connected()
+        defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let original = root.appendingPathComponent("a")
+        let logs = original.appendingPathComponent(" logs ")
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: false)
+        model.browse(" logs ")
+        try await eventually { !model.isLoading }
+        XCTAssertTrue(model.locationValidated)
+        XCTAssertEqual(model.path, logs.path)
+
+        model.browse("..")
+        try await eventually { !model.isLoading }
+        XCTAssertEqual(model.path, original.path)
+
+        let target = root.appendingPathComponent("b/nested")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: original.appendingPathComponent("linked logs"), withDestinationURL: target)
+        model.browse("linked logs/..")
+        try await eventually { !model.isLoading }
+        XCTAssertTrue(model.locationValidated)
+        XCTAssertEqual(model.path, root.appendingPathComponent("b").path, "应先解析远端链接，再解析上级目录")
+    }
+
+    @MainActor
+    func testRelativeBrowseRequiresVerifiedCurrentDirectory() async throws {
+        let (session, model, root) = try await connected()
+        defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        model.browse(root.appendingPathComponent("missing").path)
+        try await eventually { !model.isLoading && model.error != nil }
+        XCTAssertFalse(model.locationValidated)
+
+        model.browse(".")
+        try await eventually { !model.isLoading }
+        XCTAssertFalse(model.locationValidated)
+        XCTAssertTrue(model.error?.contains("相对路径") == true)
+
+        let absolute = root.appendingPathComponent("b").path
+        model.browse(absolute)
+        try await eventually { model.locationValidated && model.path == absolute }
+    }
+
+    @MainActor
+    func testRepeatedRelativeBrowseDuringLoadingLeavesNoError() async throws {
+        let (session, model, root) = try await connected()
+        defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("a/logs")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+
+        XCTAssertTrue(model.browse("logs"))
+        XCTAssertTrue(model.isLoading)
+        XCTAssertFalse(model.browse("logs"))
+        XCTAssertNil(model.error)
+
+        try await eventually { model.locationValidated && !model.isLoading }
+        XCTAssertEqual(model.path, target.path)
+        XCTAssertNil(model.error, "目录加载成功后不应显示相对路径校验错误")
+    }
+
+    @MainActor
     func testRepeatedLogicalDirectoryReportsKeepSelectionValid() async throws {
         let (session, model, root) = try await connected()
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }

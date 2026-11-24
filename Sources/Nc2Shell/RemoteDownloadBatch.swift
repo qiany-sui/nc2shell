@@ -5,6 +5,7 @@ import Nc2ShellCore
 final class RemoteDownloadBatch {
     let directory: String
     let connectionID: UUID
+    let locationRevision: UUID
     let count: Int
     let allowRootRename: Bool
     let conflicts: TransferConflictPrompt
@@ -23,8 +24,9 @@ final class RemoteDownloadBatch {
     private var pending: [Request] = []
     var hasPendingRequests: Bool { !pending.isEmpty }
 
-    init(directory: String, connectionID: UUID, model: RemoteFilesModel, count: Int, allowRootRename: Bool = true) {
+    init(directory: String, connectionID: UUID, locationRevision: UUID, model: RemoteFilesModel, count: Int, allowRootRename: Bool = true) {
         self.directory = directory; self.connectionID = connectionID; self.model = model; self.count = count
+        self.locationRevision = locationRevision
         self.allowRootRename = allowRootRename
         conflicts = model.makeConflictPrompt()
     }

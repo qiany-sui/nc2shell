@@ -92,7 +92,7 @@ final class RemoteFilesModel: ObservableObject {
     func preparePromiseRecovery(_ file: RemoteFile, target: URL, batch: RemoteDownloadBatch) throws -> TransferRecoveryTicket? {
         guard let recoveryManager else { return nil }
         guard isConnected, connectionID == batch.connectionID,
-              batch.hasStarted || (validateSelection(batch.directory, batch.connectionID) && canDownload([file])) else {
+              batch.hasStarted || (validateSelection(batch.directory, batch.connectionID, revision: batch.locationRevision) && canDownload([file])) else {
             throw ProfileError("连接或目录已变化，请重新拖出项目。")
         }
         guard let record = recoveryRecord(name: file.name, direction: .download,
@@ -268,9 +268,18 @@ final class RemoteFilesModel: ObservableObject {
         if enabled, followSuspension == nil, let reportedPath { navigate(reportedPath, followed: true) }
     }
 
-    func browse(_ path: String) {
+    @discardableResult
+    func browse(_ path: String) -> Bool {
+        guard isConnected else { return false }
+        let isAbsolute = path.hasPrefix("/")
+        guard isAbsolute || locationValidated else {
+            if !isLoading { error = "当前目录尚未确认，无法解析相对路径。请先打开一个绝对路径。" }
+            return false
+        }
         following = false
-        navigate(path)
+        // 保留空格和路径组件，让远端 REALPATH 按实际符号链接解析。
+        navigate(isAbsolute ? path : RemoteFile.join(self.path, path))
+        return true
     }
 
     func prepareSearch() -> Bool {
@@ -493,7 +502,7 @@ final class RemoteFilesModel: ObservableObject {
             completion(SFTPError.message("连接已变化，请重新拖出文件。")); return
         }
         if !batch.hasStarted {
-            guard validateSelection(batch.directory, batch.connectionID) else {
+            guard validateSelection(batch.directory, batch.connectionID, revision: batch.locationRevision) else {
                 completion(SFTPError.message(error ?? "目录已变化，请重新拖出文件。")); return
             }
             guard canDownload([file]) else {

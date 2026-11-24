@@ -70,8 +70,11 @@ struct ContentView: View {
     private var connectionSidebar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("Nc2Shell").font(.system(size: 18, weight: .regular)).lineLimit(1).minimumScaleFactor(0.85)
-                Spacer(minLength: 4)
+                WorkspaceTitlebarArea()
+                    .overlay(alignment: .leading) {
+                        Text("Nc2Shell").font(.system(size: 18, weight: .regular)).lineLimit(1).minimumScaleFactor(0.85)
+                            .allowsHitTesting(false)
+                    }
                 Button { model.sidebarVisible = false } label: { Image(systemName: "sidebar.left") }
                     .buttonStyle(WorkspaceIconButton()).buttonToolTip("收拢连接栏").accessibilityLabel("收拢连接栏")
             }.padding(.leading, 96).padding(.trailing, 14).frame(height: WorkspaceAppearance.headerHeight)
@@ -147,9 +150,8 @@ struct ContentView: View {
         let selected = model.selectedProfileID == profile.id
         let active = model.selectedSession?.profile.id == profile.id
         let compact = sidebarWidth < 280
-        return HStack(spacing: compact ? 8 : 10) {
-            Image(systemName: "server.rack").font(.system(size: 20, weight: .light)).frame(width: 24).foregroundStyle(WorkspaceAppearance.text)
-            VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: compact ? 6 : 8) {
                 HStack(spacing: 7) {
                     if pending != nil {
                         ProgressView().controlSize(.small).scaleEffect(0.65).frame(width: 10, height: 10).accessibilityHidden(true)
@@ -157,27 +159,30 @@ struct ContentView: View {
                         Circle().fill(connected ? Color.green : WorkspaceAppearance.secondary).frame(width: 6, height: 6)
                     }
                     Text(profile.name).font(.system(size: 15, weight: .regular)).lineLimit(1).help(profile.name)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityValue(active ? "当前会话" : "")
                     if let pending {
                         Text(pending.state == .reconnecting ? "重连中" : "连接中")
                             .font(.system(size: 10)).foregroundStyle(WorkspaceAppearance.accent).fixedSize()
-                    } else if active { Text("当前").font(.system(size: 10)).foregroundStyle(WorkspaceAppearance.accent).fixedSize() }
+                    }
                 }
-                Text(profile.destination).font(.system(size: 13)).foregroundStyle(WorkspaceAppearance.secondary)
-                    .lineLimit(1).truncationMode(.middle).help(profile.destination)
+                .layoutPriority(1)
+                Button {
+                    // 连点可能早于界面刷新，执行时再次检查当前状态。
+                    guard !model.sessions.contains(where: { $0.profile.id == profile.id && ($0.state == .connecting || $0.state == .reconnecting) }) else { return }
+                    model.connect(profile)
+                } label: { Image(systemName: "play").font(.system(size: 15)) }
+                    .buttonStyle(WorkspaceIconButton()).disabled(pending != nil)
+                    .accessibilityLabel("连接 \(profile.name)")
+                Menu { connectionMenu(profile) } label: { Image(systemName: "ellipsis").font(.system(size: 16)) }
+                    .menuStyle(.button).buttonStyle(WorkspaceIconButton()).menuIndicator(.hidden)
+                    .tint(WorkspaceAppearance.text).fixedSize()
+                    .accessibilityLabel("管理连接")
             }
-            Spacer(minLength: 0)
-            Button {
-                // 连点可能早于界面刷新，执行时再次检查当前状态。
-                guard !model.sessions.contains(where: { $0.profile.id == profile.id && ($0.state == .connecting || $0.state == .reconnecting) }) else { return }
-                model.connect(profile)
-            } label: { Image(systemName: "play").font(.system(size: 15)) }
-                .buttonStyle(WorkspaceIconButton()).disabled(pending != nil)
-                .accessibilityLabel("连接 \(profile.name)")
-            Menu { connectionMenu(profile) } label: { Image(systemName: "ellipsis").font(.system(size: 16)) }
-                .menuStyle(.button).buttonStyle(WorkspaceIconButton()).menuIndicator(.hidden)
-                .tint(WorkspaceAppearance.text).fixedSize()
-                .accessibilityLabel("管理连接")
-        }.padding(.leading, compact ? 14 : 20).padding(.trailing, compact ? 10 : 18).frame(height: 66)
+            Text(profile.destination).font(.system(size: 12)).foregroundStyle(WorkspaceAppearance.secondary)
+                .lineLimit(1).truncationMode(.middle).help(profile.destination)
+                .padding(.leading, 13)
+        }.padding(.leading, compact ? 14 : 18).padding(.trailing, compact ? 10 : 12).frame(height: 66)
             .background(ConnectionSelectionAppearance())
             .background(selected ? WorkspaceAppearance.selected : .clear)
             .overlay(alignment: .leading) { Rectangle().fill(active ? WorkspaceAppearance.accent : .clear).frame(width: 5) }
@@ -212,6 +217,7 @@ struct ContentView: View {
                     .buttonStyle(WorkspaceIconButton()).buttonToolTip("展开连接栏").accessibilityLabel("展开连接栏")
                     .padding(.leading, 96).padding(.trailing, 12)
             }
+            WorkspaceTitlebarArea().frame(width: 16)
             workspaceTabs
             Button {
                 if let profile = model.workspaceProfile ?? model.selectedSession?.profile { model.connect(profile) }
@@ -282,25 +288,26 @@ struct ContentView: View {
     }
 
     private var workspaceTabs: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
-                    ForEach(model.workspaces) { workspace in
-                        if let session = model.session(workspace.primarySessionID) {
-                            SessionTab(session: session, title: model.workspaceTitle(workspace), selected: workspace.id == model.selectedWorkspaceID,
-                                       split: workspace.secondarySessionID != nil,
-                                       select: { model.selectWorkspace(workspace.id) }, close: { model.closeWorkspace(workspace) })
-                                .id(workspace.id)
+        GeometryReader { geometry in
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 0) {
+                        ForEach(model.workspaces) { workspace in
+                            if let session = model.session(workspace.primarySessionID) {
+                                SessionTab(session: session, title: model.workspaceTitle(workspace), selected: workspace.id == model.selectedWorkspaceID,
+                                           split: workspace.secondarySessionID != nil,
+                                           select: { model.selectWorkspace(workspace.id) }, close: { model.closeWorkspace(workspace) })
+                                    .id(workspace.id)
+                            }
                         }
-                    }
-                }.padding(.leading, 12)
+                        WorkspaceTitlebarArea().frame(minWidth: 16)
+                    }.frame(minWidth: geometry.size.width, minHeight: WorkspaceAppearance.headerHeight)
+                }
+                .onAppear { revealSelectedTab(proxy) }
+                .onChange(of: model.selectedWorkspaceID) { _, _ in revealSelectedTab(proxy) }
+                .onChange(of: model.workspaces.map(\.id)) { _, _ in revealSelectedTab(proxy) }
+                .onChange(of: geometry.size.width) { _, _ in revealSelectedTab(proxy) }
             }
-            .onAppear { revealSelectedTab(proxy) }
-            .onChange(of: model.selectedWorkspaceID) { _, _ in revealSelectedTab(proxy) }
-            .onChange(of: model.workspaces.map(\.id)) { _, _ in revealSelectedTab(proxy) }
-            .background(GeometryReader { geometry in
-                Color.clear.onChange(of: geometry.size.width) { _, _ in revealSelectedTab(proxy) }
-            })
         }
     }
 

@@ -183,12 +183,16 @@ struct TerminalSettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if showsShortcuts {
-                        Text("必须包含 ⌘；普通 Ctrl 组合仍传给远端。按键支持字母、数字、标点或 return。")
+                        Text("点击右侧组合键后直接按下新快捷键，必须包含 ⌘；Esc 取消录制。普通 Ctrl 组合仍传给远端。")
                             .font(.system(size: 12)).foregroundStyle(WorkspaceAppearance.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         VStack(spacing: 0) {
                             ForEach(TerminalAction.allCases) { action in
-                                ShortcutRow(action: action, shortcut: Binding(get: { draft.shortcuts[action] ?? action.defaultShortcut }, set: { draft.shortcuts[action] = $0 }))
+                                ShortcutRow(action: action, shortcut: Binding(get: { draft.shortcuts[action] ?? action.defaultShortcut }, set: { draft.shortcuts[action] = $0 })) { candidate in
+                                    var proposed = draft
+                                    proposed.shortcuts[action] = candidate
+                                    _ = try proposed.validated()
+                                }
                                 if action != TerminalAction.allCases.last { WorkspaceAppearance.line.frame(height: 1) }
                             }
                         }.padding(10)
@@ -292,34 +296,22 @@ struct TerminalSettingsView: View {
 private struct ShortcutRow: View {
     let action: TerminalAction
     @Binding var shortcut: AppShortcut
+    let validate: (AppShortcut) throws -> Void
+    @State private var error: String?
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text(action.title).font(.system(size: 13)).frame(maxWidth: .infinity, alignment: .leading)
-            Text("⌘").font(.system(size: 15)).foregroundStyle(WorkspaceAppearance.secondary).frame(width: 20)
-                .help("所有应用快捷键都包含 Command")
-            Toggle("⇧", isOn: $shortcut.shift).accessibilityLabel("\(action.title) Shift")
-            Toggle("⌥", isOn: $shortcut.option).accessibilityLabel("\(action.title) Option")
-            Toggle("⌃", isOn: $shortcut.control).accessibilityLabel("\(action.title) Control")
-            TextField("按键", text: $shortcut.key).modifier(WorkspaceFormFieldStyle(height: 28)).frame(width: 72)
-                .accessibilityLabel("\(action.title)按键")
-        }.toggleStyle(ShortcutModifierStyle()).padding(.vertical, 1)
-    }
-}
-
-private struct ShortcutModifierStyle: ToggleStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        Button { configuration.isOn.toggle() } label: {
-            configuration.label.font(.system(size: 15))
-                .frame(width: 28, height: 26)
-                .foregroundStyle(configuration.isOn ? WorkspaceAppearance.accent : WorkspaceAppearance.secondary)
-                .background(configuration.isOn ? WorkspaceAppearance.accent.opacity(0.12) : WorkspaceAppearance.inputFill,
-                            in: RoundedRectangle(cornerRadius: 5))
-                .overlay(RoundedRectangle(cornerRadius: 5)
-                    .stroke(configuration.isOn ? WorkspaceAppearance.accent.opacity(0.5) : WorkspaceAppearance.inputBorder, lineWidth: 1))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain)
-            .accessibilityValue(configuration.isOn ? "已启用" : "未启用")
-            .accessibilityAddTraits(configuration.isOn ? .isSelected : [])
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Text(action.title).font(.system(size: 13)).frame(maxWidth: .infinity, alignment: .leading)
+                ShortcutRecorder(action: action, shortcut: shortcut, onRecord: { candidate in
+                    try validate(candidate)
+                    shortcut = candidate
+                }, onError: { error = $0 }).frame(width: 156, height: 28)
+            }
+            if let error {
+                Text(error).font(.system(size: 11)).foregroundStyle(WorkspaceAppearance.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }.padding(.vertical, 2)
     }
 }
