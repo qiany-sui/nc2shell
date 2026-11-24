@@ -24,15 +24,8 @@ struct ContentView: View {
                     } else { welcome }
                     if showTransfers {
                         Rectangle().fill(WorkspaceAppearance.line).frame(height: 1)
-                        VStack(spacing: 0) {
-                            HStack {
-                                Text("传输管理").font(.headline)
-                                Spacer()
-                                Button { showTransfers = false } label: { Image(systemName: "xmark") }
-                                    .buttonStyle(WorkspaceIconButton()).help("收起传输管理")
-                            }.padding(.horizontal, 16).padding(.top, 4)
-                            TransferQueueView(model: model)
-                        }.frame(minHeight: 150, idealHeight: 220, maxHeight: 300)
+                        TransferQueueView(model: model, close: { showTransfers = false })
+                            .frame(minHeight: 150, idealHeight: 220, maxHeight: 300)
                             .background(WorkspaceAppearance.panel)
                     }
                 }.frame(minWidth: 580, maxWidth: .infinity)
@@ -46,9 +39,9 @@ struct ContentView: View {
                 }
                 Spacer(minLength: 8)
                 Button { showTransfers.toggle() } label: { Image(systemName: "arrow.up.arrow.down") }
-                    .buttonStyle(WorkspaceIconButton()).help("传输管理与待恢复任务")
+                    .buttonStyle(WorkspaceIconButton())
                     .accessibilityLabel("传输管理")
-                Text("0.12.21").font(.system(size: 11)).foregroundStyle(WorkspaceAppearance.secondary)
+                Text("0.12.27").font(.system(size: 11)).foregroundStyle(WorkspaceAppearance.secondary)
             }.font(.system(size: 13)).foregroundStyle(WorkspaceAppearance.secondary)
                 .padding(.horizontal, 18).frame(height: 42).background(WorkspaceAppearance.panel)
         }
@@ -80,7 +73,7 @@ struct ContentView: View {
                 Text("Nc2Shell").font(.system(size: 18, weight: .regular)).lineLimit(1).minimumScaleFactor(0.85)
                 Spacer(minLength: 4)
                 Button { model.sidebarVisible = false } label: { Image(systemName: "sidebar.left") }
-                    .buttonStyle(WorkspaceIconButton()).help("收拢连接栏").accessibilityLabel("收拢连接栏")
+                    .buttonStyle(WorkspaceIconButton()).buttonToolTip("收拢连接栏").accessibilityLabel("收拢连接栏")
             }.padding(.leading, 96).padding(.trailing, 14).frame(height: WorkspaceAppearance.headerHeight)
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(WorkspaceAppearance.secondary)
@@ -98,7 +91,7 @@ struct ContentView: View {
                     Button { model.connectionQuery = ""; connectionSearchFocused = true } label: {
                         Image(systemName: "xmark.circle.fill").font(.system(size: 14))
                             .foregroundStyle(WorkspaceAppearance.secondary)
-                    }.buttonStyle(WorkspaceIconButton()).help("清除连接搜索").accessibilityLabel("清除连接搜索")
+                    }.buttonStyle(WorkspaceIconButton()).accessibilityLabel("清除连接搜索")
                 }
             }.font(.system(size: 15)).padding(.leading, 12).padding(.trailing, 4).frame(height: 42)
                 .background(WorkspaceAppearance.inputFill, in: RoundedRectangle(cornerRadius: 6))
@@ -142,7 +135,7 @@ struct ContentView: View {
                     .buttonStyle(.plain).disabled(model.storageError != nil)
                 Spacer()
                 Button(action: model.showSettings) { Image(systemName: "gearshape") }
-                    .buttonStyle(WorkspaceIconButton()).help("设置")
+                    .buttonStyle(WorkspaceIconButton()).buttonToolTip("设置")
                     .accessibilityLabel("设置")
             }.padding(.horizontal, 18).frame(height: 58)
         }.background(WorkspaceAppearance.sidebar)
@@ -179,11 +172,11 @@ struct ContentView: View {
                 model.connect(profile)
             } label: { Image(systemName: "play").font(.system(size: 15)) }
                 .buttonStyle(WorkspaceIconButton()).disabled(pending != nil)
-                .help(pending == nil ? "新建“\(profile.name)”连接会话" : "此连接正在连接，请稍候或在终端上方取消")
                 .accessibilityLabel("连接 \(profile.name)")
             Menu { connectionMenu(profile) } label: { Image(systemName: "ellipsis").font(.system(size: 16)) }
                 .menuStyle(.button).buttonStyle(WorkspaceIconButton()).menuIndicator(.hidden)
-                .tint(WorkspaceAppearance.text).fixedSize().help("管理 \(profile.name)")
+                .tint(WorkspaceAppearance.text).fixedSize()
+                .accessibilityLabel("管理连接")
         }.padding(.leading, compact ? 14 : 20).padding(.trailing, compact ? 10 : 18).frame(height: 66)
             .background(ConnectionSelectionAppearance())
             .background(selected ? WorkspaceAppearance.selected : .clear)
@@ -216,7 +209,7 @@ struct ContentView: View {
         HStack(spacing: 0) {
             if !model.sidebarVisible {
                 Button { model.sidebarVisible = true } label: { Image(systemName: "sidebar.left") }
-                    .buttonStyle(WorkspaceIconButton()).help("展开连接栏").accessibilityLabel("展开连接栏")
+                    .buttonStyle(WorkspaceIconButton()).buttonToolTip("展开连接栏").accessibilityLabel("展开连接栏")
                     .padding(.leading, 96).padding(.trailing, 12)
             }
             workspaceTabs
@@ -225,7 +218,7 @@ struct ContentView: View {
                 else { model.newConnection() }
             } label: { Image(systemName: "plus") }
                 .buttonStyle(WorkspaceIconButton()).padding(.horizontal, 4)
-                .help((model.workspaceProfile ?? model.selectedSession?.profile).map { "新建“\($0.name)”会话" } ?? "新建连接")
+                .buttonToolTip("新建连接")
                 .accessibilityLabel("新建会话")
                 .disabled(model.workspaceProfile == nil && model.selectedSession == nil && model.storageError != nil)
             if !model.workspaces.isEmpty {
@@ -240,12 +233,12 @@ struct ContentView: View {
                     }
                 } label: { Image(systemName: "chevron.down").font(.system(size: 12)).frame(width: 32, height: 32) }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .tint(WorkspaceAppearance.text).help("所有会话").accessibilityLabel("所有会话")
+                    .tint(WorkspaceAppearance.text).accessibilityLabel("所有会话")
             }
             Rectangle().fill(WorkspaceAppearance.line).frame(width: 1, height: 16).padding(.horizontal, 10)
             HStack(spacing: 4) {
                 Button { model.split() } label: { Image(systemName: "rectangle.split.1x2") }
-                    .buttonStyle(WorkspaceIconButton()).help("上下分屏").accessibilityLabel("上下分屏")
+                    .buttonStyle(WorkspaceIconButton()).buttonToolTip("分屏").accessibilityLabel("上下分屏")
                     .disabled(model.selectedSession == nil)
                 Menu {
                     Button("上下分屏") { model.split(.rows) }
@@ -256,11 +249,11 @@ struct ContentView: View {
                     }
                 } label: { Image(systemName: "chevron.down") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().font(.system(size: 10)).foregroundStyle(WorkspaceAppearance.text).tint(WorkspaceAppearance.text).frame(width: 16, height: 32)
-                    .help("分屏与窗格").accessibilityLabel("分屏与窗格").disabled(model.selectedSession == nil)
+                    .accessibilityLabel("分屏与窗格").disabled(model.selectedSession == nil)
                 Button { model.selectedSession?.showFind() } label: { Image(systemName: "magnifyingglass") }
-                    .buttonStyle(WorkspaceIconButton()).help("查找终端内容").disabled(model.selectedSession == nil)
+                    .buttonStyle(WorkspaceIconButton()).accessibilityLabel("查找终端内容").disabled(model.selectedSession == nil)
                 Button { model.filesVisible.toggle() } label: { Image(systemName: "sidebar.right") }
-                    .buttonStyle(WorkspaceIconButton()).help(model.filesVisible ? "收起文件面板" : "展开文件面板")
+                    .buttonStyle(WorkspaceIconButton()).buttonToolTip(model.filesVisible ? "收起文件面板" : "展开文件面板")
                     .accessibilityLabel(model.filesVisible ? "收起文件面板" : "展开文件面板").disabled(model.selectedSession == nil)
                 Menu {
                     if let session = model.selectedSession {
@@ -281,8 +274,9 @@ struct ContentView: View {
                     }
                     Button("传输管理与待恢复任务") { showTransfers.toggle() }
                     if let profile = model.workspaceProfile { Button("编辑“\(profile.name)”连接…") { model.editor = profile } }
-                } label: { Image(systemName: "ellipsis") }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().font(.system(size: 16)).foregroundStyle(WorkspaceAppearance.text).tint(WorkspaceAppearance.text).frame(width: 32, height: 32).help("更多操作")
+                } label: { Image(systemName: "ellipsis").font(.system(size: 16)).frame(width: 32, height: 32) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().foregroundStyle(WorkspaceAppearance.text).tint(WorkspaceAppearance.text)
+                    .accessibilityLabel("更多工作区操作")
             }
         }.padding(.trailing, 14).frame(height: WorkspaceAppearance.headerHeight).background(WorkspaceAppearance.panel)
     }
@@ -361,9 +355,9 @@ private struct SessionTab: View {
                     }
                     if split { Image(systemName: "rectangle.split.2x1").font(.caption) }
                 }.frame(maxWidth: .infinity, alignment: .leading).frame(height: WorkspaceAppearance.headerHeight - 5).contentShape(Rectangle())
-            }.buttonStyle(.plain).help("\(title)\n\(session.profile.destination) · 端口 \(String(session.profile.port))")
+            }.buttonStyle(.plain)
             Button(action: close) { Image(systemName: "xmark").font(.system(size: 13)) }
-                .buttonStyle(WorkspaceIconButton()).help("关闭此标签的所有窗格")
+                .buttonStyle(WorkspaceIconButton())
                 .accessibilityLabel("关闭 \(title) 标签")
         }.padding(.leading, 16).padding(.trailing, 8).frame(minWidth: 170, maxWidth: 250)
             .foregroundStyle(selected ? WorkspaceAppearance.text : WorkspaceAppearance.secondary)

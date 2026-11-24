@@ -111,7 +111,7 @@ private struct SessionPane: View {
                         Circle().fill(selected ? WorkspaceAppearance.accent : Color.secondary.opacity(0.5)).frame(width: 5, height: 5)
                         Text(session.profile.destination).lineLimit(1).truncationMode(.middle)
                     }
-                }.buttonStyle(.plain).help("将焦点切到此终端，菜单与文件面板跟随此会话")
+                }.buttonStyle(.plain)
                 Spacer(minLength: 2)
                 Menu {
                     Button("查找终端内容") { focus(); session.showFind() }
@@ -130,7 +130,7 @@ private struct SessionPane: View {
                     }
                     Button("关闭此窗格", action: close)
                 } label: { Image(systemName: "ellipsis").frame(width: 24, height: 24) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("当前窗格操作")
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("当前窗格操作")
                     .tint(Color(nsColor: session.theme.foreground))
             }.font(.system(size: 11, weight: .medium)).buttonStyle(.plain)
                 .foregroundStyle(Color(nsColor: session.theme.foreground).opacity(selected ? 0.9 : 0.6))
@@ -153,6 +153,7 @@ private struct SessionPane: View {
                     Text(error).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
                     Spacer()
                     Button { session.logError = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
+                        .accessibilityLabel("关闭日志错误提示")
                 }.padding(8)
             }
             if session.searchVisible { TerminalSearchBar(session: session, selected: selected, onFocus: focus) }
@@ -215,18 +216,18 @@ private struct TerminalSearchBar: View {
                     .background(Color(nsColor: session.theme.foreground).opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
                     .overlay(RoundedRectangle(cornerRadius: 5).stroke(editing ? WorkspaceAppearance.accent.opacity(0.65) : Color(nsColor: session.theme.foreground).opacity(0.15)))
                 Button { session.showFind(.previous) } label: { Image(systemName: "chevron.up").font(.system(size: 13)) }
-                    .help("上一项").accessibilityLabel("上一项")
+                    .buttonToolTip("上一项").accessibilityLabel("上一项")
                 Button { session.showFind(.next) } label: { Image(systemName: "chevron.down").font(.system(size: 13)) }
-                    .help("下一项").accessibilityLabel("下一项")
+                    .buttonToolTip("下一项").accessibilityLabel("下一项")
                 Menu {
                     Toggle("区分大小写", isOn: $session.searchOptions.caseSensitive)
                     Toggle("正则表达式", isOn: $session.searchOptions.regex)
                     Toggle("匹配整词", isOn: $session.searchOptions.wholeWord)
                 } label: { Image(systemName: "line.3.horizontal.decrease").frame(width: 26, height: 32) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("查找选项")
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().buttonToolTip("查找选项")
                     .tint(Color(nsColor: session.theme.foreground))
                 Button { session.closeSearch() } label: { Image(systemName: "xmark").font(.system(size: 13)) }
-                    .help("关闭查找").accessibilityLabel("关闭查找")
+                    .buttonToolTip("关闭查找").accessibilityLabel("关闭查找")
             }.buttonStyle(WorkspaceIconButton(foreground: Color(nsColor: session.theme.foreground)))
             if !session.searchSummary.isEmpty {
                 Text(session.searchSummary).font(.caption2).foregroundStyle(.secondary).lineLimit(1)

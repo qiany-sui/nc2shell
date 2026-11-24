@@ -173,7 +173,6 @@ struct ConnectionEditor: View {
                     SecureField("密码", text: $password, prompt: Text(hasExistingPassword ? "留空保留同账户已有密码" : "可选，留空在连接时输入"))
                 }.frame(width: 354)
                 WorkspaceFormToggle(title: "记住密码", isOn: $profile.rememberPassword)
-                    .help("在此 Mac 的钥匙串中记住账号密码")
             }
             helpText(profile.rememberPassword ? "填写密码需明确用户名；密码存入此 Mac 的钥匙串，下次打开应用可用。" : "填写密码需明确用户名；未记住的密码仅在本次应用运行期间保留。")
             DisclosureGroup("密码认证说明") {

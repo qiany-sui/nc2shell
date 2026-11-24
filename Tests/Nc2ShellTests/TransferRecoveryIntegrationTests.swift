@@ -73,6 +73,9 @@ final class TransferRecoveryIntegrationTests: XCTestCase {
         try await eventually { stopped && manager.activeIDs.isEmpty }
         XCTAssertEqual(item.state, .failed)
         let record = try XCTUnwrap(manager.pendingRecords.first)
+        model.clearFinishedTransfers()
+        XCTAssertTrue(model.transferItems.isEmpty)
+        XCTAssertEqual(manager.pendingRecords.map(\.id), [record.id])
         model.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.path)
         try await eventually { model.canTransfer }
         model.recoverTransfer(record.id)

@@ -41,13 +41,32 @@ struct TransferQueueView: View {
     @ObservedObject var model: AppModel
     @StateObject private var presentation: TransferQueuePresentation
     @State private var showCompleted = false
+    let close: () -> Void
 
-    init(model: AppModel) {
+    init(model: AppModel, close: @escaping () -> Void) {
         self.model = model
+        self.close = close
         _presentation = StateObject(wrappedValue: TransferQueuePresentation(model: model))
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("传输管理").font(.headline)
+                Spacer()
+                Button("清空已结束记录") {
+                    model.sessions.forEach { $0.files.clearFinishedTransfers() }
+                }
+                .disabled(!presentation.entries.contains { $0.item.state.isFinished })
+                .buttonToolTip("清空成功、失败和已取消的传输历史，保留文件和待恢复记录")
+                Button(action: close) { Image(systemName: "xmark") }
+                    .buttonStyle(WorkspaceIconButton()).accessibilityLabel("收起传输管理")
+            }.padding(.horizontal, 16).padding(.top, 4)
+            queue
+        }
+    }
+
+    private var queue: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 if presentation.active.isEmpty && presentation.attention.isEmpty {
@@ -102,22 +121,22 @@ private struct TransferQueueRow: View {
                 Spacer(minLength: 4)
                 if item.state == .running || item.state == .queued {
                     Button { model.pauseTransfer(item.id) } label: { Image(systemName: "pause.fill").font(.system(size: 13)) }
-                        .help("暂停传输").accessibilityLabel("暂停传输")
+                        .buttonToolTip("暂停传输").accessibilityLabel("暂停传输")
                 }
                 if item.state == .paused {
                     Button { model.resumeTransfer(item.id) } label: { Image(systemName: "play.fill").font(.system(size: 13)) }
-                        .help("继续传输").accessibilityLabel("继续传输")
+                        .buttonToolTip("继续传输").accessibilityLabel("继续传输")
                 }
                 if !item.state.isFinished {
                     Button { model.cancelQueuedTransfer(item.id) } label: { Image(systemName: "xmark").font(.system(size: 13)) }
-                        .help("取消此任务").accessibilityLabel("取消此任务")
+                        .buttonToolTip("取消此任务").accessibilityLabel("取消此任务")
                 }
                 if model.canRetry(item) {
                     Button { model.retryTransfer(item.id) } label: { Image(systemName: "arrow.clockwise").font(.system(size: 14)) }
-                        .help("重试传输").accessibilityLabel("重试传输")
+                        .buttonToolTip("重试传输").accessibilityLabel("重试传输")
                 }
                 Button { showDetails.toggle() } label: { Image(systemName: showDetails ? "chevron.up" : "chevron.down").font(.system(size: 12)) }
-                    .help(showDetails ? "收起传输详情" : "查看来源、目标与详情").accessibilityLabel("传输详情")
+                    .buttonToolTip(showDetails ? "收起传输详情" : "查看来源、目标与详情").accessibilityLabel("传输详情")
             }.buttonStyle(WorkspaceIconButton())
             if item.state == .running {
                 TimelineView(.periodic(from: .now, by: 1)) { context in progressDetails(at: context.date) }

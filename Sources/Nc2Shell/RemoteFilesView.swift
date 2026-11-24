@@ -42,28 +42,13 @@ struct RemoteFilesView: View {
         return nil
     }
 
-    private var downloadHelp: String {
-        if let reason = enqueueBlockedReason { return reason }
-        if selectedFiles.isEmpty { return "请先选择要下载的文件或文件夹" }
-        if selectedFiles.contains(where: { $0.kind != .file && $0.kind != .directory }) {
-            return "所选项目包含符号链接或特殊文件，无法下载"
-        }
-        return selectedFiles.count > 1 ? "下载所选 \(selectedFiles.count) 项…" : "下载所选项目…"
-    }
-
     private var createDirectoryHelp: String {
-        if let reason = enqueueBlockedReason { return reason }
+        if let reason = enqueueBlockedReason { return "新建文件夹 · " + reason }
         if !canTransfer {
             return model.isTransferring || model.transferItems.contains(where: { !$0.state.isFinished })
                 ? "请先完成或取消当前传输，再新建文件夹" : "其他文件操作正在占用，请稍候"
         }
         return "新建文件夹"
-    }
-
-    private var followLabel: String {
-        if !model.following { return "恢复跟随" }
-        if model.followSuspension != nil { return "跟随已暂缓" }
-        return model.reportedPath == nil ? "等待终端目录" : "正在跟随终端"
     }
 
     private var panelHeader: some View {
@@ -73,13 +58,13 @@ struct RemoteFilesView: View {
                 Spacer()
                 if model.isLoading { ProgressView().controlSize(.mini) }
                 Button(action: browseParent) { Image(systemName: "arrow.up").font(.system(size: 14)) }
-                    .buttonStyle(WorkspaceIconButton()).help("上级目录").accessibilityLabel("上级目录")
+                    .buttonStyle(WorkspaceIconButton()).buttonToolTip("上级目录").accessibilityLabel("上级目录")
                     .disabled(!model.isConnected || !model.locationValidated || model.isLoading || model.isManagingFiles || model.path == "/")
                 Button(action: model.refresh) { Image(systemName: "arrow.clockwise").font(.system(size: 14)) }
-                    .buttonStyle(WorkspaceIconButton()).help("刷新目录").accessibilityLabel("刷新目录")
+                    .buttonStyle(WorkspaceIconButton()).buttonToolTip("刷新目录").accessibilityLabel("刷新目录")
                     .disabled(!model.isConnected || model.isLoading || model.isManagingFiles)
                 Button(action: close) { Image(systemName: "xmark").font(.system(size: 14)) }
-                    .buttonStyle(WorkspaceIconButton()).help("收起文件面板").accessibilityLabel("收起文件面板")
+                    .buttonStyle(WorkspaceIconButton()).buttonToolTip("收起文件面板").accessibilityLabel("收起文件面板")
             }
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
@@ -111,7 +96,7 @@ struct RemoteFilesView: View {
                             .accessibilityLabel(hasPathDraft ? "远程路径草稿，尚未前往" : "远程路径")
                             .help(hasPathDraft ? "草稿：\(pathInput)\n当前目录：\(model.path)\n回车前往，Esc 取消" : pathInput)
                         Menu { pathMenu } label: { Image(systemName: "chevron.down").font(.system(size: 10)) }
-                            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(WorkspaceAppearance.secondary).help("目录导航与收藏")
+                            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(WorkspaceAppearance.secondary).buttonToolTip("目录导航与收藏")
                     }.padding(.horizontal, 10).frame(height: 40)
                         .background(WorkspaceAppearance.inputFill, in: RoundedRectangle(cornerRadius: 5))
                         .overlay(RoundedRectangle(cornerRadius: 5).stroke(hasPathDraft ? WorkspaceAppearance.accent.opacity(0.65) : WorkspaceAppearance.inputBorder))
@@ -122,7 +107,6 @@ struct RemoteFilesView: View {
                                 .font(.system(size: 12, weight: .medium))
                         }.foregroundStyle(model.following ? WorkspaceAppearance.accent : WorkspaceAppearance.secondary)
                     }.buttonStyle(.plain).fixedSize().disabled(!model.isConnected)
-                        .help(followLabel + "；点击暂停或恢复。只跟随远端实际报告的目录。")
                 }
                 if hasPathDraft {
                     Text("路径草稿 · 回车前往，Esc 取消")
@@ -132,20 +116,22 @@ struct RemoteFilesView: View {
             }
             HStack(spacing: 8) {
                 Button { upload() } label: { Image(systemName: "tray.and.arrow.up").font(.system(size: 17, weight: .light)) }
-                    .disabled(!model.canEnqueue).help(enqueueBlockedReason ?? "上传文件或文件夹…").accessibilityLabel("上传")
+                    .disabled(!model.canEnqueue)
+                    .buttonToolTip("上传")
+                    .accessibilityLabel("上传")
                 Button { download(selectedFiles) } label: { Image(systemName: "tray.and.arrow.down").font(.system(size: 17, weight: .light)) }
                     .disabled(!model.canDownload(selectedFiles))
-                    .help(downloadHelp).accessibilityLabel("下载")
+                    .buttonToolTip("下载").accessibilityLabel("下载")
                 Button { editName() } label: { Image(systemName: "folder.badge.plus") }
-                    .help(createDirectoryHelp).accessibilityLabel("新建文件夹").disabled(!canTransfer)
+                    .buttonToolTip(createDirectoryHelp).accessibilityLabel("新建文件夹").disabled(!canTransfer)
                 Spacer(minLength: 12)
                 Button { showFilter.toggle() } label: {
                     Image(systemName: "line.3.horizontal.decrease")
                         .foregroundStyle(showFilter || !browser.query.isEmpty ? WorkspaceAppearance.accent : WorkspaceAppearance.text)
-                }.help(showFilter ? "收起筛选栏，保留筛选条件" : "筛选当前目录文件").accessibilityLabel("筛选文件")
+                }.buttonToolTip("筛选").accessibilityLabel("筛选文件")
                 Menu { fileMenu } label: { Image(systemName: "ellipsis").font(.system(size: 16)).frame(width: 32, height: 32) }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .foregroundStyle(WorkspaceAppearance.text).tint(WorkspaceAppearance.text).help("更多文件操作")
+                    .foregroundStyle(WorkspaceAppearance.text).tint(WorkspaceAppearance.text).accessibilityLabel("更多文件操作")
             }.buttonStyle(WorkspaceIconButton())
             if showFilter {
                 HStack(spacing: 6) {
@@ -158,7 +144,7 @@ struct RemoteFilesView: View {
                         .onExitCommand { browser.query = ""; showFilter = false }
                         .accessibilityLabel("筛选当前目录文件")
                     Button { browser.query = ""; showFilter = false } label: { Image(systemName: "xmark").font(.system(size: 13)) }
-                        .buttonStyle(WorkspaceIconButton()).help("清除并关闭筛选（Esc）").accessibilityLabel("清除并关闭筛选")
+                        .buttonStyle(WorkspaceIconButton()).accessibilityLabel("清除并关闭筛选")
                 }.font(.system(size: 14)).padding(.leading, 10).padding(.trailing, 4).frame(height: 40)
                     .background(WorkspaceAppearance.inputFill, in: RoundedRectangle(cornerRadius: 5))
                     .overlay(RoundedRectangle(cornerRadius: 5).stroke(filterFocused ? WorkspaceAppearance.accent.opacity(0.65) : WorkspaceAppearance.inputBorder))
@@ -167,7 +153,6 @@ struct RemoteFilesView: View {
                     Text("筛选：\(browser.query)").lineLimit(1).truncationMode(.middle)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }.font(.caption).buttonStyle(.plain).foregroundStyle(WorkspaceAppearance.accent)
-                    .help("筛选：\(browser.query)\n点击编辑或清除")
             }
             if model.following, let reason = model.followSuspension {
                 Text("\(reason)\n文件面板仍属于 \(model.server)")
@@ -310,7 +295,6 @@ struct RemoteFilesView: View {
                 }
             }.frame(height: 36).contentShape(Rectangle())
         }.buttonStyle(.plain)
-            .help(browser.sortField == field ? (browser.ascending ? "当前升序，点击降序排列" : "当前降序，点击升序排列") : "按\(field.title)升序排列")
             .accessibilityLabel("按\(field.title)排序")
     }
 
@@ -352,7 +336,7 @@ struct RemoteFilesView: View {
                 Spacer()
                 Button(action: showTransfers) {
                     Label(model.transferItems.isEmpty ? "传输管理" : "传输管理 · \(model.transferItems.count)", systemImage: "arrow.up.arrow.down")
-                }.buttonStyle(.plain).help("所有会话的传输任务与恢复记录")
+                }.buttonStyle(.plain)
             }.font(.system(size: 12)).foregroundStyle(WorkspaceAppearance.secondary)
             }
         }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
@@ -512,7 +496,7 @@ struct CompactTransferView: View {
                         Text(title).font(.system(size: 14)).lineLimit(1).truncationMode(.middle)
                         Text(subtitle).font(.system(size: 12)).foregroundStyle(WorkspaceAppearance.secondary).lineLimit(2)
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                }.buttonStyle(.plain).help("\(title)\n\(subtitle)\n查看此任务及全部传输")
+                }.buttonStyle(.plain)
                 if let fraction = item.fractionCompleted {
                     ProgressView(value: fraction).progressViewStyle(WorkspaceTransferProgressStyle()).frame(height: 6)
                         .accessibilityLabel("传输进度")
@@ -532,13 +516,13 @@ struct CompactTransferView: View {
             HStack(spacing: 2) {
                 if item.state == .paused {
                     Button { model.resumeTransfer(item.id) } label: { Image(systemName: "play.fill").font(.system(size: 15)) }
-                        .help("继续传输").accessibilityLabel("继续传输")
+                        .buttonToolTip("继续传输").accessibilityLabel("继续传输")
                 } else {
                     Button { model.pauseTransfer(item.id) } label: { Image(systemName: "pause.fill").font(.system(size: 15)) }
-                        .help("暂停传输").accessibilityLabel("暂停传输")
+                        .buttonToolTip("暂停传输").accessibilityLabel("暂停传输")
                 }
                 Button { model.cancelQueuedTransfer(item.id) } label: { Image(systemName: "xmark").font(.system(size: 15)) }
-                    .help("取消此任务").accessibilityLabel("取消此任务")
+                    .buttonToolTip("取消此任务").accessibilityLabel("取消此任务")
             }.buttonStyle(WorkspaceIconButton())
         }.padding(.vertical, 8)
     }

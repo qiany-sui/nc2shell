@@ -732,6 +732,14 @@ final class RemoteFilesModel: ObservableObject {
         transferItems.removeAll { $0.state == .completed }
     }
 
+    func clearFinishedTransfers() {
+        for item in transferItems where item.state == .failed {
+            // 失败项保留了供“重试”使用的操作，移走历史行时一起释放。
+            transferWork[item.id] = nil
+        }
+        transferItems.removeAll { $0.state.isFinished }
+    }
+
     func relocate(_ selected: [RemoteFile], toDirectory: String, copy: Bool, expectedPath: String, connectionID: UUID, revision: UUID) {
         guard !selected.isEmpty, validateFileOperation(expectedPath, connectionID, revision: revision, selected: selected) else { return }
         let conflicts = makeConflictPrompt()

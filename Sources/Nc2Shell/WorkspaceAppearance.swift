@@ -16,6 +16,32 @@ enum WorkspaceAppearance {
     static let inputBorder = Color(red: 58 / 255, green: 62 / 255, blue: 68 / 255)
 }
 
+extension View {
+    func buttonToolTip(_ message: String) -> some View {
+        overlay {
+            WorkspaceButtonToolTip(message: message)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .accessibilityHint(Text(verbatim: message))
+    }
+}
+
+private struct WorkspaceButtonToolTip: NSViewRepresentable {
+    let message: String
+
+    final class ToolTipView: NSView {
+        // 提示覆盖整个按钮，点击、拖动和菜单事件仍交给下方控件。
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> ToolTipView { ToolTipView() }
+
+    func updateNSView(_ view: ToolTipView, context: Context) {
+        if view.toolTip != message { view.toolTip = message }
+    }
+}
+
 struct WorkspaceIconButton: ButtonStyle {
     var foreground: Color? = nil
     func makeBody(configuration: Configuration) -> some View {

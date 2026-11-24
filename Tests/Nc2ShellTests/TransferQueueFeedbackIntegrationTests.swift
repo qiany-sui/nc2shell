@@ -89,6 +89,21 @@ final class TransferQueueFeedbackIntegrationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("remote/missing")), Data([1, 2, 3, 4]))
         model.clearCompletedTransfers()
         XCTAssertEqual(model.transferItems.map(\.state), [.failed, .cancelled, .cancelled])
+
+        model.upload([missing], expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
+        let continuing = try XCTUnwrap(model.transferItems.last)
+        model.pauseTransfer(continuing.id)
+        model.upload([missing], expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
+        let waiting = try XCTUnwrap(model.transferItems.last)
+        model.clearFinishedTransfers()
+        XCTAssertEqual(model.transferItems.map(\.id), [continuing.id, waiting.id])
+        XCTAssertFalse(model.canRetry(failed))
+        model.resumeTransfer(continuing.id)
+        try await eventually { model.canTransfer }
+        XCTAssertTrue(model.transferItems.allSatisfy { $0.state == .completed })
+        model.clearFinishedTransfers()
+        XCTAssertTrue(model.transferItems.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("remote/missing")), Data([1, 2, 3, 4]))
     }
 
     @MainActor
