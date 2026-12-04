@@ -36,11 +36,13 @@ struct ConnectionEditor: View {
     @State private var authentication: ConnectionAuthenticationChoice
     @State private var showBackupPassword: Bool
     @State private var confirmPasswordRemoval = false
+    @State private var connectAfterPasswordRemoval = false
     private let isNew: Bool
     private let hasExistingPassword: Bool
-    let onSave: (ConnectionProfile, String?, Bool) -> Void
+    let onSave: (ConnectionProfile, String?, Bool, Bool) throws -> Void
 
-    init(profile: ConnectionProfile, hasTemporaryPassword: Bool = false, onSave: @escaping (ConnectionProfile, String?, Bool) -> Void) {
+    init(profile: ConnectionProfile, hasTemporaryPassword: Bool = false,
+         onSave: @escaping (ConnectionProfile, String?, Bool, Bool) throws -> Void) {
         _profile = State(initialValue: profile)
         _port = State(initialValue: String(profile.port))
         isNew = profile.name.isEmpty
@@ -99,12 +101,12 @@ struct ConnectionEditor: View {
             VStack(spacing: 8) {
                 if let error { WorkspaceFormMessage(message: error) }
                 HStack {
-                    Label("仅保存配置，稍后连接", systemImage: "internaldrive")
-                        .font(.system(size: 12)).foregroundStyle(WorkspaceAppearance.secondary)
                     Spacer()
                     Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                         .buttonStyle(WorkspaceFormButtonStyle())
                     Button("保存") { save() }.keyboardShortcut(.defaultAction)
+                        .buttonStyle(WorkspaceFormButtonStyle())
+                    Button("保存并连接") { save(connectAfterSaving: true) }
                         .buttonStyle(WorkspaceFormButtonStyle(primary: true))
                 }
             }.padding(.horizontal, 20).padding(.vertical, 10)
@@ -114,7 +116,9 @@ struct ConnectionEditor: View {
             .tint(WorkspaceAppearance.accent).environment(\.colorScheme, .dark)
             .alert("改用 SSH 默认配置？", isPresented: $confirmPasswordRemoval) {
                 Button("取消", role: .cancel) {}
-                Button("移除已保存密码并保存", role: .destructive) { save(confirmedPasswordRemoval: true) }
+                Button(connectAfterPasswordRemoval ? "移除密码、保存并连接" : "移除已保存密码并保存", role: .destructive) {
+                    save(confirmedPasswordRemoval: true, connectAfterSaving: connectAfterPasswordRemoval)
+                }
             } message: {
                 Text("将移除此连接在 App 中记住的账号密码，之后需要时重新输入。系统 SSH 配置和私钥文件不会被修改。")
             }
@@ -206,17 +210,18 @@ struct ConnectionEditor: View {
             .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
     }
 
-    private func save(confirmedPasswordRemoval: Bool = false) {
+    private func save(confirmedPasswordRemoval: Bool = false, connectAfterSaving: Bool = false) {
         do {
             guard let value = Int(port) else { throw ProfileError("请输入有效端口。") }
             profile.port = value
             let submission = authentication.submission(profile: profile, password: password)
             let validated = try submission.profile.validated()
             if authentication == .sshDefaults, hasExistingPassword, !confirmedPasswordRemoval {
+                connectAfterPasswordRemoval = connectAfterSaving
                 confirmPasswordRemoval = true
                 return
             }
-            onSave(validated, submission.password, submission.clearTemporaryPassword)
+            try onSave(validated, submission.password, submission.clearTemporaryPassword, connectAfterSaving)
         } catch { self.error = error.localizedDescription }
     }
 

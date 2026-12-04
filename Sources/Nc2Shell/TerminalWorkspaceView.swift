@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import SwiftTerm
+import Nc2ShellCore
 
 struct TerminalWorkspaceView: View {
     @ObservedObject var model: AppModel
@@ -15,7 +16,7 @@ struct TerminalWorkspaceView: View {
             HStack(spacing: 0) {
                 panes.frame(minWidth: minimumTerminal, maxWidth: .infinity)
                 if showFiles {
-                    WorkspaceDivider(width: $model.filePanelWidth, limits: 300...550, trailing: true, label: "调整文件面板宽度")
+                    WorkspaceDivider(width: $model.filePanelWidth, limits: AppModel.filePanelWidthLimits, trailing: true, label: "调整文件面板宽度")
                 }
                 if let focused = model.selectedSession {
                     // 收起只改变宽度，保留列表选择与正在编辑的路径。
@@ -56,7 +57,7 @@ struct TerminalWorkspaceView: View {
     }
 
     private func pane(_ session: TerminalSession) -> some View {
-        SessionPane(session: session, split: workspace.secondarySessionID != nil, selected: workspace.focusedSessionID == session.id,
+        SessionPane(model: model, session: session, split: workspace.secondarySessionID != nil, selected: workspace.focusedSessionID == session.id,
                     focus: { model.focus(session.id, requestResponder: false) },
                     activate: { model.focus(session.id) }, close: { model.close(session) })
             .frame(minWidth: 220, minHeight: 160)
@@ -95,6 +96,7 @@ private struct TerminalPaneDivider: View {
 }
 
 private struct SessionPane: View {
+    let model: AppModel
     @ObservedObject var session: TerminalSession
     let split: Bool
     let selected: Bool
@@ -102,41 +104,12 @@ private struct SessionPane: View {
     let activate: () -> Void
     let close: () -> Void
 
+    private var dimmed: Bool { split && !selected }
+    private var foreground: SwiftUI.Color { Color(nsColor: session.theme.foreground) }
+
     var body: some View {
         VStack(spacing: 0) {
-            if split {
-            HStack(spacing: 4) {
-                Button(action: activate) {
-                    HStack(spacing: 6) {
-                        Circle().fill(selected ? WorkspaceAppearance.accent : Color.secondary.opacity(0.5)).frame(width: 5, height: 5)
-                        Text(session.profile.destination).lineLimit(1).truncationMode(.middle)
-                    }
-                }.buttonStyle(.plain)
-                Spacer(minLength: 2)
-                Menu {
-                    Button("查找终端内容") { focus(); session.showFind() }
-                    Button(session.logURL == nil ? "开始会话日志…" : "停止会话日志") { session.toggleLogging() }
-                        .disabled(session.state != .connected)
-                    Divider()
-                    if session.state == .reconnecting {
-                        Button("取消自动重连", action: session.disconnect)
-                    } else if session.isRunning {
-                        Button("断开") {
-                            if AppModel.confirm(title: "断开当前连接？", detail: "前台运行的远程任务可能中断。", action: "断开") { session.disconnect() }
-                        }.disabled(session.state == .disconnecting && session.process?.running == true)
-                    } else {
-                        Button("重新连接") { session.start() }
-                        Button("手动认证重新连接") { session.start(useRememberedPassword: false) }
-                    }
-                    Button("关闭此窗格", action: close)
-                } label: { Image(systemName: "ellipsis").frame(width: 24, height: 24) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("当前窗格操作")
-                    .tint(Color(nsColor: session.theme.foreground))
-            }.font(.system(size: 11, weight: .medium)).buttonStyle(.plain)
-                .foregroundStyle(Color(nsColor: session.theme.foreground).opacity(selected ? 0.9 : 0.6))
-                .padding(.horizontal, 12).frame(height: 28)
-                .overlay(alignment: .bottom) { Rectangle().fill(Color(nsColor: session.theme.foreground).opacity(0.07)).frame(height: 1) }
-            }
+            if split { splitHeader }
             if session.state == .connecting || session.state == .reconnecting || session.state == .failed {
                 connectionFeedback
             }
@@ -157,16 +130,88 @@ private struct SessionPane: View {
                 }.padding(8)
             }
             if session.searchVisible { TerminalSearchBar(session: session, selected: selected, onFocus: focus) }
-            TerminalHost(session: session, focused: selected && !session.searchVisible, onFocus: focus)
+            TerminalHost(session: session, focused: selected && !session.searchVisible, dimmed: dimmed, onFocus: focus)
                 .id(ObjectIdentifier(session.terminal)).padding(.horizontal, split ? 14 : 20).padding(.top, split ? 8 : 20).padding(.bottom, 8)
 
         }
-        .foregroundStyle(Color(nsColor: session.theme.foreground))
-        .background(Color(nsColor: session.theme.background))
+        .foregroundStyle(foreground)
+        .background {
+            Color(nsColor: session.theme.background)
+                .overlay(foreground.opacity(dimmed ? 0.03 : 0))
+        }
+        .overlay(alignment: .top) {
+            if split && selected {
+                Rectangle().fill(WorkspaceAppearance.accent).frame(height: 2)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
         .environment(\.colorScheme, session.theme == .light ? .light : .dark)
     }
 
+    private var splitHeader: some View {
+        HStack(spacing: 4) {
+            SplitPaneTitle(destination: session.profile.destination, files: session.files, selected: selected, activate: activate)
+            Spacer(minLength: 2)
+            Menu {
+                Button("查找终端内容") { focus(); session.showFind() }
+                Button(session.logURL == nil ? "开始会话日志…" : "停止会话日志") { session.toggleLogging() }
+                    .disabled(session.state != .connected)
+                Divider()
+                if session.state == .reconnecting {
+                    Button("取消自动重连", action: session.disconnect)
+                } else if session.isRunning {
+                    Button("断开") {
+                        if AppModel.confirm(title: "断开当前连接？", detail: "前台运行的远程任务可能中断。", action: "断开") { session.disconnect() }
+                    }.disabled(session.state == .disconnecting && session.process?.running == true)
+                } else {
+                    Button("重新连接") { session.start() }
+                    Button("手动认证重新连接") { session.start(useRememberedPassword: false) }
+                }
+                Button("关闭此窗格", action: close)
+            } label: { Image(systemName: "ellipsis").frame(width: 24, height: 24) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("当前窗格操作")
+                .tint(foreground.opacity(selected ? 0.9 : 0.6))
+        }.font(.system(size: 11, weight: .medium)).buttonStyle(.plain)
+            .foregroundStyle(foreground.opacity(selected ? 0.9 : 0.6))
+            .padding(.horizontal, 12).frame(height: 28)
+            .background(WorkspaceAppearance.accent.opacity(selected ? 0.035 : 0))
+            .overlay(alignment: .bottom) { Rectangle().fill(foreground.opacity(0.07)).frame(height: 1) }
+    }
+
     private var connectionFeedback: some View {
+        Group {
+            if session.state == .failed {
+                let actions = TerminalFailureButtons(model: model, session: session)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 10) {
+                        connectionMessage.fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 0)
+                        actions
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        connectionMessage
+                        actions
+                    }
+                }
+            } else {
+                HStack(alignment: .top, spacing: 10) {
+                    connectionMessage
+                    Spacer(minLength: 0)
+                    Button("取消连接") {
+                        // 点击时重新确认状态，避免认证恰好完成后中断已连接的会话。
+                        guard session.state == .connecting || session.state == .reconnecting else { return }
+                        session.disconnect()
+                    }
+                }
+            }
+        }
+        .buttonStyle(.bordered).controlSize(.small)
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(foreground.opacity(0.04))
+        .overlay(alignment: .bottom) { Rectangle().fill(foreground.opacity(0.08)).frame(height: 1) }
+    }
+
+    private var connectionMessage: some View {
         HStack(alignment: .top, spacing: 10) {
             if session.state == .failed {
                 Image(systemName: "exclamationmark.circle").foregroundStyle(WorkspaceAppearance.accent)
@@ -177,24 +222,78 @@ private struct SessionPane: View {
                 Text(session.state == .failed ? "连接出现异常" : session.state == .reconnecting ? "等待自动重连…" : "正在连接…")
                     .font(.system(size: 13, weight: .medium))
                 Text(session.state == .failed || session.state == .reconnecting ? session.statusText : "如需密码或确认主机指纹，请在下方终端完成。")
-                    .font(.system(size: 12)).foregroundStyle(Color(nsColor: session.theme.foreground).opacity(0.7))
+                    .font(.system(size: 12)).foregroundStyle(foreground.opacity(0.7))
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
-            Spacer(minLength: 0)
-            if session.state == .failed {
-                Button("重新连接") { session.start() }
-            } else {
-                Button("取消连接") {
-                    // 点击时重新确认状态，避免认证恰好完成后中断已连接的会话。
-                    guard session.state == .connecting || session.state == .reconnecting else { return }
-                    session.disconnect()
+        }
+    }
+}
+
+struct SplitPaneTitle: View {
+    let destination: String
+    @ObservedObject var files: RemoteFilesModel
+    let selected: Bool
+    let activate: () -> Void
+
+    var reportedDirectory: (name: String, path: String)? {
+        // 使用已确认的终端目录报告，手动浏览文件不会改变窗格标题。
+        guard files.followSuspension == nil, let path = files.reportedPath else { return nil }
+        return (path.split(separator: "/").last.map(String.init) ?? "/", path)
+    }
+
+    var body: some View {
+        let directory = reportedDirectory
+        Button(action: activate) {
+            HStack(spacing: 6) {
+                Circle().fill(selected ? WorkspaceAppearance.accent : Color.secondary.opacity(0.5)).frame(width: 5, height: 5)
+                Text(destination).lineLimit(1).truncationMode(.middle)
+                if let directory {
+                    Label(directory.name, systemImage: "folder").lineLimit(1).opacity(0.8).help(directory.path)
                 }
             }
         }
-        .buttonStyle(.bordered).controlSize(.small)
-        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: session.theme.foreground).opacity(0.04))
-        .overlay(alignment: .bottom) { Rectangle().fill(Color(nsColor: session.theme.foreground).opacity(0.08)).frame(height: 1) }
+        .accessibilityLabel(directory.map { "\(destination)，\($0.name)" } ?? destination)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+struct TerminalFailureButtons: View {
+    @ObservedObject var model: AppModel
+    let session: TerminalSession
+
+    private var isCurrentFailure: Bool {
+        session.state == .failed && model.session(session.id) === session
+    }
+
+    var editableProfile: ConnectionProfile? {
+        guard isCurrentFailure, model.editor == nil, !model.settingsPresented else { return nil }
+        return model.profiles.first { $0.id == session.profile.id }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button {
+                guard isCurrentFailure else { return }
+                session.start()
+            } label: {
+                Text("重新连接").foregroundStyle(Color(nsColor: WorkspaceAppearance.terminal))
+            }
+            .buttonStyle(.borderedProminent).tint(WorkspaceAppearance.accent)
+            Button("手动认证", action: authenticateManually)
+            Button("编辑连接", action: editConnection).disabled(editableProfile == nil)
+        }.fixedSize()
+    }
+
+    func authenticateManually() {
+        guard isCurrentFailure else { return }
+        model.focus(session.id)
+        session.start(useRememberedPassword: false)
+    }
+
+    func editConnection() {
+        // 旧会话持有连接快照，编辑时再次查找仍存在的当前配置。
+        guard let profile = editableProfile else { return }
+        model.editor = profile
     }
 }
 
@@ -247,17 +346,19 @@ private struct TerminalSearchBar: View {
 private struct TerminalHost: NSViewRepresentable {
     let session: TerminalSession
     let focused: Bool
+    let dimmed: Bool
     let onFocus: () -> Void
 
     func makeNSView(context: Context) -> TerminalFocusContainer {
         let container = TerminalFocusContainer(terminal: session.terminal)
-        container.onFocus = onFocus
-        container.setFocused(focused)
+        updateNSView(container, context: context)
         return container
     }
 
     func updateNSView(_ nsView: TerminalFocusContainer, context: Context) {
         nsView.onFocus = onFocus
+        // 淡化实际终端视图，避免另加覆盖层影响鼠标选区或滚动。
+        nsView.alphaValue = dimmed ? 0.88 : 1
         nsView.setFocused(focused)
     }
 }

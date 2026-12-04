@@ -17,4 +17,9 @@ struct TerminalWorkspace: Identifiable {
         primarySessionID = sessionID
         focusedSessionID = sessionID
     }
+
+    static func tabState(primary: TerminalSession.State, secondary: TerminalSession.State?) -> TerminalSession.State {
+        let priority: [TerminalSession.State] = [.failed, .reconnecting, .connecting, .connected]
+        return priority.first { $0 == primary || $0 == secondary } ?? primary
+    }
 }

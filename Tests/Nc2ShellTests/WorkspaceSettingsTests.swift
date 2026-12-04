@@ -53,6 +53,28 @@ final class WorkspaceSettingsTests: XCTestCase {
         XCTAssertEqual(try draft.transfer.validated().downloadLimitKiB, 1_048_576)
     }
 
+    func testTerminalAppearanceValidationCanBeDistinguishedFromShortcutValidation() {
+        var terminal = TerminalPreferences()
+        terminal.fontSize = 29
+        XCTAssertThrowsError(try terminal.validated()) { error in
+            XCTAssertTrue(error is TerminalPreferences.DisplayValidationError)
+            XCTAssertEqual(error.localizedDescription, "默认字号需要在 10–28 之间。")
+        }
+
+        terminal = TerminalPreferences()
+        terminal.scrollbackLines = 12_000
+        XCTAssertThrowsError(try terminal.validated()) { error in
+            XCTAssertTrue(error is TerminalPreferences.DisplayValidationError)
+            XCTAssertEqual(error.localizedDescription, "回滚历史行数请选择 5,000、10,000 或 50,000 行。")
+        }
+
+        terminal = TerminalPreferences()
+        terminal.shortcuts[.find] = terminal.shortcuts[.splitColumns]
+        XCTAssertThrowsError(try terminal.validated()) { error in
+            XCTAssertTrue(error is ProfileError, "保留快捷键校验的错误类型")
+        }
+    }
+
     func testUnifiedSaveValidatesAllPagesBeforeWritingAndAppliesBoth() throws {
         let root = try directory()
         let terminalStore = TerminalSettingsStore(fileURL: root.appendingPathComponent("terminal.json"))

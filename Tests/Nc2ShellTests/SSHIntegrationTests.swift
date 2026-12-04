@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import SwiftUI
 import Nc2ShellCore
 @testable import Nc2Shell
 
@@ -269,6 +270,7 @@ final class SSHIntegrationTests: XCTestCase {
     @MainActor
     func testDroppedFileConflictOffersChoicesOnUnfocusedWorkspaceWindow() async throws {
         let fixture = try fixture(), session = session(fixture)
+        _ = NSApplication.shared
         session.start()
         defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
@@ -292,12 +294,19 @@ final class SSHIntegrationTests: XCTestCase {
         XCTAssertTrue(window.isVisible)
         XCTAssertNil(NSApp.mainWindow)
         XCTAssertNil(NSApp.keyWindow)
+        let wasActive = NSApp.isActive
 
-        func buttons(in view: NSView) -> [NSButton] {
-            if let button = view as? NSButton { return [button] }
-            return view.subviews.flatMap { buttons(in: $0) }
+        func mountedContent(of sheet: NSWindow) throws -> TransferConflictSheet {
+            XCTAssertTrue(sheet.sheetParent === window)
+            let content = try XCTUnwrap(sheet.contentView as? NSHostingView<TransferConflictSheet>)
+            XCTAssertEqual(content.rootView.conflict.sourcePath, source.path)
+            XCTAssertEqual(content.rootView.conflict.destinationPath, target.path)
+            XCTAssertEqual(content.rootView.conflict.sourceSize, 3)
+            XCTAssertEqual(content.rootView.conflict.destinationSize, 3)
+            XCTAssertEqual(NSApp.isActive, wasActive)
+            return content.rootView
         }
-        for title in ["取消本批", "跳过", "保留两份", "覆盖"] {
+        for choice: TransferConflictChoice in [.cancel, .skip, .keepBoth, .replace] {
             let previousID = session.files.transferItems.last?.id
             XCTAssertTrue(session.files.uploadDroppedItems([fileDropProvider(source)]))
             try await eventually {
@@ -306,16 +315,91 @@ final class SSHIntegrationTests: XCTestCase {
             }
             let sheet = try XCTUnwrap(window.attachedSheet, "拖入同名文件后应在工作区等待用户选择")
             XCTAssertEqual(try String(contentsOf: target), "old")
-            let content = try XCTUnwrap(sheet.contentView)
-            let button = try XCTUnwrap(buttons(in: content).first { $0.title == title })
-            button.performClick(nil)
+            let content = try mountedContent(of: sheet)
+            if choice == .cancel {
+                let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                          windowNumber: sheet.windowNumber, context: nil, characters: "\r",
+                                                          charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+                XCTAssertTrue(sheet.performKeyEquivalent(with: enter), "默认回车必须取消本批")
+            } else {
+                content.reply(choice, false)
+            }
             try await eventually {
                 window.attachedSheet == nil && session.files.transferItems.last?.state.isFinished == true && session.files.canTransfer
             }
-            XCTAssertEqual(session.files.transferItems.last?.state, title == "取消本批" ? .cancelled : .completed)
-            XCTAssertEqual(try String(contentsOf: target), title == "覆盖" ? "new" : "old")
-            if title == "保留两份" { XCTAssertEqual(try String(contentsOf: duplicate), "new") }
+            XCTAssertEqual(session.files.transferItems.last?.state, choice == .cancel ? .cancelled : .completed)
+            XCTAssertEqual(try String(contentsOf: target), choice == .replace ? "new" : "old")
+            if choice == .keepBoth { XCTAssertEqual(try String(contentsOf: duplicate), "new") }
         }
+
+        try Data("old".utf8).write(to: target)
+        let blocker = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 140),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+        blocker.isReleasedWhenClosed = false
+        window.beginSheet(blocker, completionHandler: nil)
+        defer { if blocker.sheetParent === window { window.endSheet(blocker) } }
+        try await eventually { window.attachedSheet === blocker }
+        XCTAssertTrue(session.files.uploadDroppedItems([fileDropProvider(source)]))
+        try await eventually { session.files.transferItems.last?.isWaitingForConflict == true }
+        XCTAssertTrue(window.attachedSheet === blocker)
+        let cancelledWhileWaiting = try XCTUnwrap(session.files.transferItems.last)
+        session.files.cancelQueuedTransfer(cancelledWhileWaiting.id)
+        try await eventually { cancelledWhileWaiting.state == .cancelled && session.files.canTransfer }
+        XCTAssertTrue(window.attachedSheet === blocker)
+
+        XCTAssertTrue(session.files.uploadDroppedItems([fileDropProvider(source)]))
+        try await eventually { session.files.transferItems.last?.isWaitingForConflict == true }
+        XCTAssertTrue(window.attachedSheet === blocker)
+        let queuedRevision = session.files.locationRevision
+        session.files.refresh()
+        try await eventually { !session.files.isLoading && session.files.locationValidated }
+        XCTAssertNotEqual(session.files.locationRevision, queuedRevision)
+        window.endSheet(blocker)
+        try await eventually { window.attachedSheet != nil && window.attachedSheet !== blocker }
+        let shownAfterBlocker = try XCTUnwrap(window.attachedSheet)
+        try mountedContent(of: shownAfterBlocker).reply(.skip, false)
+        try await eventually {
+            window.attachedSheet == nil && session.files.transferItems.last?.state.isFinished == true && session.files.canTransfer
+        }
+        XCTAssertEqual(session.files.transferItems.last?.state, .completed, "展示前等待期间的刷新不能使新冲突弹窗失效")
+        XCTAssertEqual(try String(contentsOf: target), "old")
+
+        XCTAssertTrue(session.files.uploadDroppedItems([fileDropProvider(source)]))
+        try await eventually { window.attachedSheet != nil }
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        let originalDirectory = session.files.path
+        let shownRevision = session.files.locationRevision
+        session.files.refresh()
+        try await eventually { !session.files.isLoading && session.files.locationValidated }
+        XCTAssertEqual(session.files.path, originalDirectory)
+        XCTAssertNotEqual(session.files.locationRevision, shownRevision)
+        try mountedContent(of: sheet).reply(.replace, false)
+        try await eventually {
+            window.attachedSheet == nil && session.files.transferItems.last?.state.isFinished == true && session.files.canTransfer
+        }
+        XCTAssertEqual(session.files.transferItems.last?.state, .failed)
+        XCTAssertTrue(session.files.transferItems.last?.detail?.contains("目录") == true)
+        XCTAssertEqual(try String(contentsOf: target), "old", "刷新后旧弹窗的覆盖操作不能写入目标")
+
+        let nextSource = sources.appendingPathComponent(name + "-next.txt")
+        try Data("next".utf8).write(to: nextSource)
+        XCTAssertTrue(session.files.uploadDroppedItems([fileDropProvider(source), fileDropProvider(nextSource)]))
+        try await eventually { window.attachedSheet != nil }
+        let escapeSheet = try XCTUnwrap(window.attachedSheet)
+        _ = try mountedContent(of: escapeSheet)
+        let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                   windowNumber: escapeSheet.windowNumber, context: nil, characters: "\u{1B}",
+                                                   charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53))
+        escapeSheet.sendEvent(escape)
+        do {
+            try await eventually { window.attachedSheet == nil && session.files.transferItems.last?.state.isFinished == true }
+        } catch {
+            XCTFail("Esc 应关闭冲突弹窗并结束本批传输")
+            return
+        }
+        XCTAssertEqual(session.files.transferItems.last?.state, .cancelled)
+        XCTAssertEqual(try String(contentsOf: target), "old", "Esc 取消不能覆盖原文件")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: base.appendingPathComponent(nextSource.lastPathComponent).path))
     }
 
     @MainActor

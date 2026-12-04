@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Nc2Shell
 
@@ -5,6 +7,32 @@ final class TransferQueueProgressTests: XCTestCase {
     @MainActor
     private func item() -> TransferQueueItem {
         TransferQueueItem(connectionID: UUID(), name: "sample", direction: .upload, source: "/source", target: "/target", isFilePromise: false)
+    }
+
+    func testTransferSpeedUsesPerSecondSuffixAndClampsLargeRates() {
+        let typicalRate = ByteCountFormatter.string(fromByteCount: 9_400_000, countStyle: .file)
+        XCTAssertEqual(WorkspaceTransferSpeed.formatted(9_400_000.75), "\(typicalRate)/s")
+        let maximumRate = ByteCountFormatter.string(fromByteCount: Int64.max, countStyle: .file)
+        XCTAssertEqual(WorkspaceTransferSpeed.formatted(Double(UInt64.max)), "\(maximumRate)/s")
+    }
+
+    @MainActor
+    func testTransferProgressKeepsAccentInInactiveEnvironment() throws {
+        func pixel(in view: some View, at x: Int) throws -> NSColor {
+            let image = try XCTUnwrap(ImageRenderer(content: view).cgImage)
+            let color = NSBitmapImageRep(cgImage: image).colorAt(x: x, y: 3)
+            return try XCTUnwrap(color?.usingColorSpace(.sRGB))
+        }
+
+        let progress = ProgressView(value: 0.5)
+            .progressViewStyle(WorkspaceTransferProgressStyle())
+            .frame(width: 120, height: 6).background(.black)
+        let reference = Rectangle().fill(WorkspaceAppearance.accent).frame(width: 120, height: 6)
+        let expected = try pixel(in: reference, at: 30)
+        let inactive = progress.environment(\.controlActiveState, .inactive)
+        XCTAssertEqual(try pixel(in: progress.environment(\.controlActiveState, .key), at: 30), expected)
+        XCTAssertEqual(try pixel(in: inactive, at: 30), expected)
+        XCTAssertNotEqual(try pixel(in: inactive, at: 90), expected)
     }
 
     @MainActor

@@ -5,6 +5,83 @@ import Nc2ShellCore
 
 final class RemotePermissionsIntegrationTests: XCTestCase {
     @MainActor
+    func testFileSheetsValidateInlineAndRejectOldDirectoryRevision() async throws {
+        let (session, client, root) = try await connected()
+        defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let model = session.files
+        let source = root.appendingPathComponent("source.txt")
+        let target = root.appendingPathComponent("archive")
+        try Data([4, 2]).write(to: source)
+        XCTAssertEqual(chmod(source.path, 0o600), 0)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        model.browse(root.path)
+        try await wait { model.path == root.path && model.canManageFiles }
+        let file = try XCTUnwrap(model.files.first { $0.name == source.lastPathComponent })
+        let location = RemoteFileDialogLocation(model)
+        let name = RemoteNameEdit(file: file, location: location, server: "demo@example.test")
+        let permissions = RemotePermissionEdit(file: file, location: location, server: "demo@example.test")
+        let relocate = RemoteRelocationEdit(files: [file], copy: true, location: location, server: "demo@example.test",
+                                            bookmarks: [target.path], recentPaths: [root.path])
+        XCTAssertEqual(name.placeholder, "文件名称")
+        for invalid in ["", ".", "..", "包含/斜杠", "空\0字符"] {
+            XCTAssertNotNil(name.validationError(for: invalid))
+            XCTAssertFalse(name.submit(invalid, to: model))
+        }
+        XCTAssertNil(name.validationError(for: " 新名字.txt "))
+        XCTAssertFalse(relocate.submit("relative/archive", to: model))
+        XCTAssertFalse(permissions.apply("7777", to: model))
+        XCTAssertEqual(try mode(source), 0o600)
+
+        model.refresh()
+        try await wait { model.path == root.path && model.canManageFiles }
+        XCTAssertFalse(name.submit("should-not-rename.txt", to: model))
+        XCTAssertFalse(relocate.submit(target.path, to: model))
+        XCTAssertFalse(permissions.apply("644", to: model))
+        XCTAssertEqual(try mode(source), 0o600)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent(source.lastPathComponent).path))
+
+        let fresh = RemoteNameEdit(file: nil, location: RemoteFileDialogLocation(model), server: "demo@example.test")
+        XCTAssertEqual(fresh.placeholder, "文件夹名称")
+        XCTAssertFalse(fresh.canSubmit("", to: model))
+        XCTAssertTrue(fresh.submit(" 示例目录 ", to: model))
+        try await wait { model.files.contains { $0.name == " 示例目录 " } && model.canManageFiles }
+
+        let currentFile = try XCTUnwrap(model.files.first { $0.name == source.lastPathComponent })
+        let copy = RemoteRelocationEdit(files: [currentFile], copy: true, location: RemoteFileDialogLocation(model),
+                                        server: "demo@example.test", bookmarks: [target.path], recentPaths: [root.path])
+        let copied = target.appendingPathComponent(source.lastPathComponent)
+        XCTAssertTrue(copy.submit(try XCTUnwrap(copy.bookmarks.first), to: model))
+        try await wait { FileManager.default.fileExists(atPath: copied.path) && model.canManageFiles }
+        XCTAssertEqual(try Data(contentsOf: copied), Data([4, 2]))
+
+        let permissionsFile = try XCTUnwrap(model.files.first { $0.name == source.lastPathComponent })
+        let currentPermissions = RemotePermissionEdit(file: permissionsFile, location: RemoteFileDialogLocation(model),
+                                                      server: "demo@example.test")
+        XCTAssertTrue(currentPermissions.apply("640", to: model))
+        try await wait { (try? self.mode(source)) == 0o640 && model.canManageFiles }
+    }
+
+    @MainActor
+    func testPropertiesSheetKeepsSymbolicLinksReadOnly() async throws {
+        let (session, client, root) = try await connected()
+        defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let model = session.files
+        let target = root.appendingPathComponent("target")
+        let link = root.appendingPathComponent("alias")
+        try Data([9]).write(to: target)
+        XCTAssertEqual(chmod(target.path, 0o600), 0)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        model.browse(root.path)
+        try await wait { model.path == root.path && model.canManageFiles }
+        let file = try XCTUnwrap(model.files.first { $0.name == link.lastPathComponent })
+        let properties = RemotePermissionEdit(file: file, location: RemoteFileDialogLocation(model), server: "demo@example.test")
+        XCTAssertEqual(properties.fullPath, link.path)
+        XCTAssertFalse(properties.supportsPermissions)
+        XCTAssertFalse(properties.apply("644", to: model))
+        XCTAssertEqual(try mode(target), 0o600)
+    }
+
+    @MainActor
     private func connected() async throws -> (TerminalSession, SFTPClient, URL) {
         guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else {
             throw XCTSkip("运行 scripts/integration-smoke.py 启用隔离 SSH 联调")

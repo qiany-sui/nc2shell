@@ -6,54 +6,75 @@ struct TransferCleanupView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("清理传输半成品").font(.headline)
-            if let record = controller.record {
-                Text(record.name).font(.subheadline)
-                Text(verbatim: "\(record.account.username)@\(record.account.host):\(record.account.port)")
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            if controller.phase == .ready, let plan = controller.plan {
-                Text(plan.items.isEmpty ? "未发现需要删除的半成品；确认后将放弃续传并清理本任务的恢复资料。" : "将永久删除下面列出的半成品，并放弃本任务的续传。删除无法撤销；清理中断时，已删除的部分不会恢复。")
-                Text("\(plan.items.count) 个文件或文件夹 · \(ByteCountFormatter.string(fromByteCount: Int64(clamping: plan.bytes), countStyle: .file))")
-                    .font(.caption).foregroundStyle(.secondary)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(plan.items) { item in
-                            Label("\(item.remote ? "远程" : "本地")：\(item.path)", systemImage: item.isDirectory ? "folder" : "doc")
-                                .font(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                }.frame(maxHeight: .infinity)
-            } else if controller.isWorking {
-                HStack {
-                    ProgressView().controlSize(.small)
-                    Text(controller.phase == .inspecting ? "正在校验任务与暂存内容…" : controller.phase == .cancelling ? "正在停止，等待文件操作结束…" : "正在清理…")
+        VStack(spacing: 0) {
+            WorkspaceFormHeader(title: "清理传输半成品", subtitle: controller.record?.name ?? "检查暂存内容后再确认清理。", icon: "trash")
+                .padding(.horizontal, 20).padding(.vertical, 10)
+            WorkspaceAppearance.line.frame(height: 1)
+            VStack(alignment: .leading, spacing: 12) {
+                if let record = controller.record {
+                    Text(verbatim: "\(record.account.username)@\(record.account.host):\(record.account.port)")
+                        .font(.system(.caption, design: .monospaced)).foregroundStyle(WorkspaceAppearance.secondary)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }
-                Text("文件较大时，内容校验可能需要一些时间。").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-            } else if controller.phase == .done {
-                Text("清理完成，任务恢复资料已移除。")
-                Spacer()
-            } else {
-                if let error = controller.error { ScrollView { Text(error).foregroundStyle(.red).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } }
-                Spacer()
-            }
+                cleanupStatus
+            }.padding(.horizontal, 20).padding(.vertical, 12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             HStack {
                 Spacer()
                 Button(controller.isWorking ? "停止" : controller.phase == .ready ? "取消" : "关闭") {
                     if controller.isWorking { controller.cancel() }
                     else { controller.cancel(); dismiss() }
-                }.keyboardShortcut(.cancelAction).disabled(controller.phase == .cancelling)
+                }.keyboardShortcut(.cancelAction).buttonStyle(WorkspaceFormButtonStyle()).disabled(controller.phase == .cancelling)
                 if controller.phase == .ready {
-                    Button("永久清理并放弃续传", role: .destructive) { controller.confirm() }
+                    Button("永久清理并放弃续传", role: .destructive, action: controller.confirm)
+                        .buttonStyle(WorkspaceFormButtonStyle(destructive: true))
                 }
-            }
+            }.padding(.horizontal, 20).padding(.vertical, 10)
+                .overlay(alignment: .top) { WorkspaceAppearance.line.frame(height: 1) }
         }
-        .padding(20).frame(width: 680, height: 440)
+        .frame(width: 680, height: 440)
+        .background(WorkspaceAppearance.panel).foregroundStyle(WorkspaceAppearance.text)
+        .tint(WorkspaceAppearance.accent).environment(\.colorScheme, .dark)
         .interactiveDismissDisabled(controller.isWorking)
         .onChange(of: controller.isConnected) { _, connected in if !connected { dismiss() } }
         .onDisappear { controller.cancel() }
+    }
+
+    @ViewBuilder private var cleanupStatus: some View {
+        if controller.phase == .ready, let plan = controller.plan {
+            WorkspaceFormSection(title: "清理预览", icon: "list.bullet") {
+                Text(plan.items.isEmpty ? "未发现需要删除的半成品。确认后将放弃续传并清理本任务的恢复资料。" : "将永久删除下面列出的半成品，并放弃本任务的续传。删除无法撤销，清理中断时已删除的部分不会恢复。")
+                    .font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+                Text("\(plan.items.count) 个文件或文件夹 · \(ByteCountFormatter.string(fromByteCount: Int64(clamping: plan.bytes), countStyle: .file))")
+                    .font(.caption).foregroundStyle(WorkspaceAppearance.secondary)
+                if !plan.items.isEmpty {
+                    CleanupPathList {
+                        ForEach(plan.items) { item in
+                            Label {
+                                Text(verbatim: "\(item.remote ? "远程" : "本地")：\(item.path)")
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } icon: {
+                                Image(systemName: item.isDirectory ? "folder" : "doc")
+                            }
+                        }
+                    }
+                }
+            }
+        } else if controller.isWorking {
+            WorkspaceFormSection(title: "当前进度", icon: "clock") {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(controller.phase == .inspecting ? "正在校验任务与暂存内容…" : controller.phase == .cancelling ? "正在停止，等待文件操作结束…" : "正在清理…")
+                }.font(.system(size: 13))
+                Text("文件较大时，内容校验可能需要一些时间。").font(.caption).foregroundStyle(WorkspaceAppearance.secondary)
+            }
+        } else if controller.phase == .done {
+            WorkspaceFormSection(title: "清理结果", icon: "checkmark.circle") {
+                Text("清理完成，任务恢复资料已移除。").font(.system(size: 13))
+            }
+        } else if let error = controller.error {
+            ScrollView { WorkspaceFormMessage(message: error) }
+        }
     }
 }
 
@@ -66,33 +87,55 @@ struct RecoveryMetadataCleanupView: View {
     @State private var done = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("清理无任务的本地恢复资料").font(.headline)
-            Text("只清理下面列出的本机检查点资料。来源、下载文件及服务器上的内容均会保留。")
+        VStack(spacing: 0) {
+            WorkspaceFormHeader(title: "清理无任务的本地恢复资料",
+                                subtitle: "只清理下面列出的本机检查点资料。来源、下载文件及服务器上的内容均会保留。", icon: "externaldrive")
+                .padding(.horizontal, 20).padding(.vertical, 10)
+            WorkspaceAppearance.line.frame(height: 1)
+            cleanupStatus.padding(.horizontal, 20).padding(.vertical, 12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            HStack {
+                if error != nil { Button("重新检查", action: inspect).buttonStyle(WorkspaceFormButtonStyle()).disabled(working) }
+                Spacer()
+                Button(done ? "关闭" : "取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction).buttonStyle(WorkspaceFormButtonStyle()).disabled(working)
+                if let candidates, !candidates.isEmpty, !done {
+                    Button("永久清理这些资料", role: .destructive) { clean(candidates) }
+                        .buttonStyle(WorkspaceFormButtonStyle(destructive: true)).disabled(working)
+                }
+            }.padding(.horizontal, 20).padding(.vertical, 10)
+                .overlay(alignment: .top) { WorkspaceAppearance.line.frame(height: 1) }
+        }.frame(width: 680, height: 400)
+            .background(WorkspaceAppearance.panel).foregroundStyle(WorkspaceAppearance.text)
+            .tint(WorkspaceAppearance.accent).environment(\.colorScheme, .dark)
+            .interactiveDismissDisabled(working)
+            .task { inspect() }
+    }
+
+    private var cleanupStatus: some View {
+        VStack(alignment: .leading, spacing: 12) {
             if working { ProgressView("正在检查或清理…").controlSize(.small) }
-            if let error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
-            if done { Text("本地恢复资料清理完成。") }
-            if let candidates {
-                Text("\(candidates.count) 份资料 · \(ByteCountFormatter.string(fromByteCount: Int64(clamping: candidates.reduce(0) { $0 + $1.bytes }), countStyle: .file))")
-                    .font(.caption).foregroundStyle(.secondary)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(candidates) { Text($0.path).font(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+            if let error {
+                ScrollView { WorkspaceFormMessage(message: error) }
+            }
+            if done {
+                WorkspaceFormSection(title: "清理结果", icon: "checkmark.circle") {
+                    Text("本地恢复资料清理完成。").font(.system(size: 13))
+                }
+            } else if let candidates {
+                WorkspaceFormSection(title: "清理预览", icon: "list.bullet") {
+                    Text("\(candidates.count) 份资料 · \(ByteCountFormatter.string(fromByteCount: Int64(clamping: candidates.reduce(0) { $0 + $1.bytes }), countStyle: .file))")
+                        .font(.caption).foregroundStyle(WorkspaceAppearance.secondary)
+                    if !candidates.isEmpty {
+                        CleanupPathList {
+                            ForEach(candidates) {
+                                Text(verbatim: $0.path).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
                     }
                 }
             }
-            Spacer()
-            HStack {
-                if error != nil { Button("重新检查") { inspect() }.disabled(working) }
-                Spacer()
-                Button(done ? "关闭" : "取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(working)
-                if let candidates, !candidates.isEmpty, !done {
-                    Button("永久清理这些资料", role: .destructive) { clean(candidates) }.disabled(working)
-                }
-            }
-        }.padding(20).frame(width: 680, height: 400)
-            .interactiveDismissDisabled(working)
-            .task { inspect() }
+        }
     }
 
     private func inspect() {
@@ -115,6 +158,19 @@ struct RecoveryMetadataCleanupView: View {
                 self.candidates = []; done = true
             } catch { self.error = "清理已停止；此前已清理的资料不会恢复。\n\(error.localizedDescription)"; self.candidates = nil }
             working = false
+        }
+    }
+}
+
+private struct CleanupPathList<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                content
+            }.frame(maxWidth: .infinity, alignment: .leading)
+                .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
         }
     }
 }

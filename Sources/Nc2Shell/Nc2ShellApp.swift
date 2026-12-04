@@ -3,7 +3,7 @@ import AppKit
 
 struct Nc2ShellApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = AppModel(recovery: .shared, transferSettings: .shared)
+    @StateObject private var model = AppModel(recovery: .shared, transferSettings: .shared, workspaceDefaults: .standard)
 
     var body: some Scene {
         Window("Nc2Shell", id: "main") {

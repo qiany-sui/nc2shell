@@ -17,6 +17,7 @@ final class RemoteNavigationState: ObservableObject {
 
     @Published private(set) var paths: [String] = []
     @Published private(set) var index: Int?
+    private(set) var recentPaths: [String] = []
     private var revision: UInt64 = 0
 
     var currentPath: String? {
@@ -44,17 +45,22 @@ final class RemoteNavigationState: ObservableObject {
             paths[target.index] = resolvedPath
             index = target.index
         } else {
-            guard currentPath != resolvedPath else { return }
+            if let currentPath, currentPath.utf8.elementsEqual(resolvedPath.utf8) { return }
             if let index { paths = Array(paths.prefix(index + 1)) }
             paths.append(resolvedPath)
             index = paths.count - 1
         }
+        // 回退后访问新目录会截断前进记录，但这些已访问的目录仍可用于快速点选。
+        recentPaths.removeAll { $0.utf8.elementsEqual(resolvedPath.utf8) }
+        recentPaths.insert(resolvedPath, at: 0)
+        if recentPaths.count > 12 { recentPaths.removeLast() }
         revision &+= 1
     }
 
     func reset() {
         paths = []
         index = nil
+        recentPaths = []
         revision &+= 1
     }
 

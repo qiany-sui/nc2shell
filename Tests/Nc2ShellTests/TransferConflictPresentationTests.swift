@@ -137,6 +137,81 @@ final class TransferConflictPresentationTests: XCTestCase {
     }
 
     @MainActor
+    func testQueuedPromptCapturesCurrentContextWhenShown() async throws {
+        let display = Display()
+        var revision = UUID()
+        var captures = 0
+        let first = TransferConflictPrompt(server: "first", present: display.present)
+        let waiting = TransferConflictPrompt(server: "waiting", captureDecisionCheck: {
+            captures += 1
+            let captured = revision
+            return { captured == revision }
+        }, present: display.present)
+        defer { first.cancel(); waiting.cancel() }
+        let active = Task { try await first.resolve(conflict) }
+        try await eventually { display.replies["first"] != nil }
+        var entered = false
+        let pending = Task { entered = true; return try await waiting.resolve(conflict) }
+        try await eventually { entered }
+        XCTAssertEqual(captures, 0)
+
+        revision = UUID()
+        display.replies["first"]?(.skip, false)
+        _ = try await active.value
+        try await eventually { display.replies["waiting"] != nil }
+        XCTAssertEqual(captures, 1)
+        display.replies["waiting"]?(.replace, true)
+        let result = try await pending.value
+        XCTAssertEqual(result, .replace)
+
+        revision = UUID()
+        let remembered = try await waiting.resolve(conflict)
+        XCTAssertEqual(remembered, .replace)
+        XCTAssertEqual(captures, 1)
+    }
+
+    @MainActor
+    func testStaleDecisionClosesPromptAdvancesQueueAndDoesNotRemember() async throws {
+        let display = Display()
+        var revision = UUID()
+        let first = TransferConflictPrompt(server: "first", captureDecisionCheck: {
+            let captured = revision
+            return { captured == revision }
+        }, present: display.present)
+        let next = TransferConflictPrompt(server: "next", present: display.present)
+        defer { first.cancel(); next.cancel() }
+        let pending = Task { try await first.resolve(conflict) }
+        try await eventually { display.replies["first"] != nil }
+        var entered = false
+        let following = Task { entered = true; return try await next.resolve(conflict) }
+        try await eventually { entered }
+
+        revision = UUID()
+        display.replies["first"]?(.replace, true)
+        do {
+            _ = try await pending.value
+            XCTFail("目录列表变化后不能使用弹窗的旧选择")
+        } catch let error as SFTPError {
+            XCTAssertTrue(error.localizedDescription.contains("冲突选择未应用"))
+        }
+        XCTAssertFalse(first.wasCancelledByUser)
+        try await eventually { display.replies["next"] != nil }
+        XCTAssertEqual(display.events, ["show first", "close first", "show next"])
+        display.replies["next"]?(.skip, false)
+        _ = try await following.value
+
+        display.replies["first"] = nil
+        let retry = Task { try await first.resolve(conflict) }
+        try await eventually { display.replies["first"] != nil }
+        revision = UUID()
+        display.replies["first"]?(.cancel, false)
+        let cancelled = try await retry.value
+        XCTAssertEqual(cancelled, .cancel)
+        XCTAssertTrue(first.wasCancelledByUser)
+        XCTAssertEqual(display.events, ["show first", "close first", "show next", "close next", "show first", "close first"])
+    }
+
+    @MainActor
     private func eventually(_ condition: () -> Bool) async throws {
         for _ in 0..<200 {
             if condition() { return }

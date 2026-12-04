@@ -1,6 +1,34 @@
 import SwiftUI
 import Combine
 
+@MainActor
+struct WorkspaceTransferStatus {
+    let label: String?
+    let image: String
+
+    init(items: [TransferQueueItem], pendingRecoveryIDs: Set<UUID>, at date: Date = Date()) {
+        let active = items.filter { !$0.state.isFinished }
+        let running = active.filter { $0.state == .running }
+        if !running.isEmpty {
+            let rate = running.compactMap { $0.currentSpeed(at: date) }.reduce(0, +)
+            label = "\(running.count) 项" + (rate > 0 ? " · " + WorkspaceTransferSpeed.formatted(rate) : "")
+            image = "arrow.up.arrow.down"
+        } else if !active.isEmpty {
+            label = "\(active.count) 项等待传输"
+            image = "arrow.up.arrow.down"
+        } else {
+            // 同一个失败任务和它的待恢复记录只算一次。
+            let additionalFailures = items.filter { item in
+                guard item.state == .failed else { return false }
+                return item.recoveryID.map { !pendingRecoveryIDs.contains($0) } ?? true
+            }
+            let count = pendingRecoveryIDs.count + additionalFailures.count
+            label = count > 0 ? "\(count) 项待处理" : nil
+            image = "exclamationmark.circle"
+        }
+    }
+}
+
 /// 汇总多个会话的队列；只订阅列表与状态变化，进度由任务行自己观察。
 @MainActor
 final class TransferQueuePresentation: ObservableObject {
@@ -39,14 +67,14 @@ final class TransferQueuePresentation: ObservableObject {
 
 struct TransferQueueView: View {
     @ObservedObject var model: AppModel
-    @StateObject private var presentation: TransferQueuePresentation
+    @ObservedObject var presentation: TransferQueuePresentation
     @State private var showCompleted = false
     let close: () -> Void
 
-    init(model: AppModel, close: @escaping () -> Void) {
+    init(model: AppModel, presentation: TransferQueuePresentation, close: @escaping () -> Void) {
         self.model = model
+        self.presentation = presentation
         self.close = close
-        _presentation = StateObject(wrappedValue: TransferQueuePresentation(model: model))
     }
 
     var body: some View {
@@ -171,7 +199,8 @@ private struct TransferQueueRow: View {
             VStack(spacing: 5) {
                 if !item.state.isFinished, let fraction = item.fractionCompleted {
                     HStack {
-                        ProgressView(value: fraction).progressViewStyle(.linear).tint(WorkspaceAppearance.accent)
+                        ProgressView(value: fraction).progressViewStyle(WorkspaceTransferProgressStyle()).frame(height: 6)
+                            .accessibilityLabel("传输进度")
                         Text("\(Int(fraction * 100))%").monospacedDigit()
                     }
                 }
@@ -181,7 +210,7 @@ private struct TransferQueueRow: View {
                     if item.state == .running {
                         if item.isWaitingForConflict { Text("等待处理冲突") }
                         else if let speed = item.currentSpeed(at: date) {
-                            Text("\(formatted(UInt64(speed)))/秒" + (item.remainingTimeText(at: date).map { " · 剩余 \($0)" } ?? ""))
+                            Text(WorkspaceTransferSpeed.formatted(speed) + (item.remainingTimeText(at: date).map { " · 剩余 \($0)" } ?? ""))
                         } else { Text("等待进展") }
                     }
                 }

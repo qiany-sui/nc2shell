@@ -30,10 +30,10 @@ final class RemoteSearchModel: ObservableObject {
         if !directory.isEmpty { error = "连接已断开，请重新连接后搜索。" }
     }
 
-    func prepare(directory: String, includeHidden: Bool) {
+    func prepare(directory: String, includeHidden: Bool, initialQuery: String = "") {
         cancel()
         self.directory = directory; self.includeHidden = includeHidden
-        query = ""; snapshot = RemoteSearchSnapshot(); error = nil; status = "输入文件名开始搜索"
+        query = initialQuery; snapshot = RemoteSearchSnapshot(); error = nil; status = "输入文件名开始搜索"
     }
 
     func start() {

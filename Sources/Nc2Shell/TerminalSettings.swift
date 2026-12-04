@@ -114,6 +114,17 @@ struct AppShortcut: Codable, Equatable, Hashable {
 }
 
 struct TerminalPreferences: Codable, Equatable {
+    enum DisplayValidationError: LocalizedError {
+        case fontSize, scrollbackLines
+
+        var errorDescription: String? {
+            switch self {
+            case .fontSize: return "默认字号需要在 10–28 之间。"
+            case .scrollbackLines: return "回滚历史行数请选择 5,000、10,000 或 50,000 行。"
+            }
+        }
+    }
+
     static let scrollbackChoices = [5_000, 10_000, 50_000]
     var theme: TerminalTheme = .midnight
     var fontSize: Double = 16
@@ -138,8 +149,8 @@ struct TerminalPreferences: Codable, Equatable {
     }
 
     func validated() throws -> TerminalPreferences {
-        guard fontSize.isFinite, (10...28).contains(fontSize) else { throw ProfileError("默认字号需要在 10–28 之间。") }
-        guard Self.scrollbackChoices.contains(scrollbackLines) else { throw ProfileError("回滚历史行数请选择 5,000、10,000 或 50,000 行。") }
+        guard fontSize.isFinite, (10...28).contains(fontSize) else { throw DisplayValidationError.fontSize }
+        guard Self.scrollbackChoices.contains(scrollbackLines) else { throw DisplayValidationError.scrollbackLines }
         guard shortcuts.count == TerminalAction.allCases.count else { throw ProfileError("快捷键配置不完整，请检查设置文件。") }
         var result = self, used: Set<AppShortcut> = []
         for action in TerminalAction.allCases {

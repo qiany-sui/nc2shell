@@ -4,30 +4,45 @@ import Nc2ShellCore
 
 struct ContentView: View {
     @ObservedObject var model: AppModel
-    @State private var sidebarWidth: CGFloat = 280
+    @StateObject private var transfers: TransferQueuePresentation
     @State private var showTransfers = false
     @FocusState private var connectionSearchFocused: Bool
+
+    init(model: AppModel) {
+        self.model = model
+        _transfers = StateObject(wrappedValue: TransferQueuePresentation(model: model))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 if model.sidebarVisible {
-                    connectionSidebar.frame(width: sidebarWidth)
-                    WorkspaceDivider(width: $sidebarWidth, limits: 260...340, label: "调整连接栏宽度")
+                    connectionSidebar.frame(width: model.sidebarWidth)
+                    WorkspaceDivider(width: $model.sidebarWidth, limits: AppModel.sidebarWidthLimits, label: "调整连接栏宽度")
                 }
-                VStack(spacing: 0) {
-                    workspaceHeader
-                    Rectangle().fill(WorkspaceAppearance.line).frame(height: 1)
-                    if let workspace = model.selectedWorkspace {
-                        TerminalWorkspaceView(model: model, workspace: workspace, showFiles: $model.filesVisible,
-                                              showTransfers: { showTransfers = true }).id(workspace.id)
-                    } else { welcome }
-                    if showTransfers {
+                GeometryReader { geometry in
+                    VStack(spacing: 0) {
+                        workspaceHeader
                         Rectangle().fill(WorkspaceAppearance.line).frame(height: 1)
-                        TransferQueueView(model: model, close: { showTransfers = false })
-                            .frame(minHeight: 150, idealHeight: 220, maxHeight: 300)
-                            .background(WorkspaceAppearance.panel)
-                    }
+                        if let workspace = model.selectedWorkspace {
+                            TerminalWorkspaceView(model: model, workspace: workspace, showFiles: $model.filesVisible,
+                                                  showTransfers: { showTransfers = true }).id(workspace.id)
+                        } else { welcome }
+                        if showTransfers {
+                            let splitRows = model.selectedWorkspace?.secondarySessionID != nil && model.selectedWorkspace?.axis == .rows
+                            let showsFiles = model.selectedWorkspace != nil && model.filesVisible
+                            let limits = TransferDrawerDivider.heightLimits(workspaceHeight: geometry.size.height,
+                                                                            splitRows: splitRows, showsFiles: showsFiles)
+                            let height = min(model.transferDrawerHeight, limits.upperBound)
+                            TransferDrawerDivider(height: height, limits: limits) { resized in
+                                // 窗口暂时较矮时，触到限位不等于改掉原来的偏好高度。
+                                if resized != height { model.transferDrawerHeight = resized }
+                            }
+                            TransferQueueView(model: model, presentation: transfers, close: { showTransfers = false })
+                                .frame(height: height)
+                                .background(WorkspaceAppearance.panel)
+                        }
+                    }.frame(width: geometry.size.width, height: geometry.size.height)
                 }.frame(minWidth: 580, maxWidth: .infinity)
             }
             Rectangle().fill(WorkspaceAppearance.line).frame(height: 1)
@@ -38,9 +53,7 @@ struct ContentView: View {
                     Text("尚未连接").padding(.leading, 9)
                 }
                 Spacer(minLength: 8)
-                Button { showTransfers.toggle() } label: { Image(systemName: "arrow.up.arrow.down") }
-                    .buttonStyle(WorkspaceIconButton())
-                    .accessibilityLabel("传输管理")
+                transferStatus
                 Text("0.12.28").font(.system(size: 11)).foregroundStyle(WorkspaceAppearance.secondary)
             }.font(.system(size: 13)).foregroundStyle(WorkspaceAppearance.secondary)
                 .padding(.horizontal, 18).frame(height: 42).background(WorkspaceAppearance.panel)
@@ -54,7 +67,8 @@ struct ContentView: View {
             if !visible, let session = model.selectedSession { model.focus(session.id) }
         }
         .sheet(item: $model.editor) { profile in
-            ConnectionEditor(profile: profile, hasTemporaryPassword: model.hasTemporaryPassword(for: profile), onSave: model.save)
+            ConnectionEditor(profile: profile, hasTemporaryPassword: model.hasTemporaryPassword(for: profile),
+                             onSave: model.saveConnection)
         }
         .sheet(isPresented: $model.settingsPresented, onDismiss: {
             if let session = model.selectedSession { model.focus(session.id) }
@@ -64,7 +78,39 @@ struct ContentView: View {
         .alert("操作未完成", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
             Button("知道了", role: .cancel) { model.errorMessage = nil }
         } message: { Text(model.errorMessage ?? "") }
-        .frame(minWidth: max(980, (model.sidebarVisible ? sidebarWidth : 0) + (model.selectedWorkspace?.secondarySessionID == nil ? 580 : (model.filesVisible ? 781 : 480))), minHeight: 600)
+        .frame(minWidth: max(980, (model.sidebarVisible ? model.sidebarWidth : 0) + (model.selectedWorkspace?.secondarySessionID == nil ? 580 : (model.filesVisible ? 781 : 480))), minHeight: 600)
+    }
+
+    @ViewBuilder private var transferStatus: some View {
+        let pending = Set(model.recovery?.pendingRecords.map(\.id) ?? [])
+        if transfers.active.isEmpty {
+            transferStatusButton(WorkspaceTransferStatus(items: transfers.entries.map(\.item), pendingRecoveryIDs: pending))
+        } else {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                transferStatusButton(WorkspaceTransferStatus(items: transfers.entries.map(\.item),
+                                                             pendingRecoveryIDs: pending, at: context.date))
+            }
+        }
+    }
+
+    @ViewBuilder private func transferStatusButton(_ status: WorkspaceTransferStatus) -> some View {
+        if let text = status.label {
+            Button { showTransfers.toggle() } label: {
+                Label(text, systemImage: status.image)
+                    .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(WorkspaceAppearance.accent)
+                    .padding(.horizontal, 9).frame(height: 28)
+                    .background(WorkspaceAppearance.accent.opacity(0.11), in: Capsule())
+                    .overlay(Capsule().stroke(WorkspaceAppearance.accent.opacity(0.36), lineWidth: 1))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain).fixedSize()
+            .buttonToolTip("传输管理").accessibilityLabel("传输管理").accessibilityValue(text)
+        } else {
+            Button { showTransfers.toggle() } label: { Image(systemName: "arrow.up.arrow.down") }
+                .buttonStyle(WorkspaceIconButton())
+                .buttonToolTip("传输管理").accessibilityLabel("传输管理")
+        }
     }
 
     private var connectionSidebar: some View {
@@ -149,7 +195,8 @@ struct ContentView: View {
         let pending = model.sessions.last { $0.profile.id == profile.id && ($0.state == .connecting || $0.state == .reconnecting) }
         let selected = model.selectedProfileID == profile.id
         let active = model.selectedSession?.profile.id == profile.id
-        let compact = sidebarWidth < 280
+        let compact = model.sidebarWidth < 280
+        let openTabs = model.workspaces(for: profile).count
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: compact ? 6 : 8) {
                 HStack(spacing: 7) {
@@ -167,13 +214,25 @@ struct ContentView: View {
                     }
                 }
                 .layoutPriority(1)
+                if openTabs > 0 {
+                    Button { model.selectExistingWorkspace(for: profile) } label: {
+                        Text("\(openTabs)").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                            .padding(.horizontal, 6).frame(minWidth: 24, minHeight: 24)
+                            .foregroundStyle(WorkspaceAppearance.accent)
+                            .background(WorkspaceAppearance.accent.opacity(0.11), in: Capsule())
+                            .overlay(Capsule().stroke(WorkspaceAppearance.accent.opacity(0.3), lineWidth: 1))
+                            .contentShape(Capsule())
+                    }.buttonStyle(.plain).fixedSize()
+                        .buttonToolTip("切换已有会话").accessibilityLabel("切换已有会话")
+                        .accessibilityValue("\(openTabs) 个已打开标签")
+                }
                 Button {
                     // 连点可能早于界面刷新，执行时再次检查当前状态。
                     guard !model.sessions.contains(where: { $0.profile.id == profile.id && ($0.state == .connecting || $0.state == .reconnecting) }) else { return }
                     model.connect(profile)
                 } label: { Image(systemName: "play").font(.system(size: 15)) }
                     .buttonStyle(WorkspaceIconButton()).disabled(pending != nil)
-                    .accessibilityLabel("连接 \(profile.name)")
+                .buttonToolTip("新建会话").accessibilityLabel("为 \(profile.name) 新建会话")
                 Menu { connectionMenu(profile) } label: { Image(systemName: "ellipsis").font(.system(size: 16)) }
                     .menuStyle(.button).buttonStyle(WorkspaceIconButton()).menuIndicator(.hidden)
                     .tint(WorkspaceAppearance.text).fixedSize()
@@ -197,7 +256,7 @@ struct ContentView: View {
     }
 
     @ViewBuilder private func connectionMenu(_ profile: ConnectionProfile) -> some View {
-        Button("连接") {
+        Button("新建会话") {
             // 菜单展开后状态仍可能变化，执行时再次检查，避免重复建连。
             guard !model.sessions.contains(where: { $0.profile.id == profile.id && ($0.state == .connecting || $0.state == .reconnecting) }) else { return }
             model.connect(profile)
@@ -220,13 +279,13 @@ struct ContentView: View {
             WorkspaceTitlebarArea().frame(width: 16)
             workspaceTabs
             Button {
-                if let profile = model.workspaceProfile ?? model.selectedSession?.profile { model.connect(profile) }
+                if let profile = model.workspaceAddProfile { model.connect(profile) }
                 else { model.newConnection() }
             } label: { Image(systemName: "plus") }
                 .buttonStyle(WorkspaceIconButton()).padding(.horizontal, 4)
-                .buttonToolTip("新建连接")
-                .accessibilityLabel("新建会话")
-                .disabled(model.workspaceProfile == nil && model.selectedSession == nil && model.storageError != nil)
+                .buttonToolTip(model.workspaceAddTitle)
+                .accessibilityLabel(model.workspaceAddTitle)
+                .disabled(model.workspaceAddProfile == nil && model.storageError != nil)
             if !model.workspaces.isEmpty {
                 Menu {
                     ForEach(model.workspaces) { workspace in
@@ -243,19 +302,7 @@ struct ContentView: View {
             }
             Rectangle().fill(WorkspaceAppearance.line).frame(width: 1, height: 16).padding(.horizontal, 10)
             HStack(spacing: 4) {
-                Button { model.split() } label: { Image(systemName: "rectangle.split.1x2") }
-                    .buttonStyle(WorkspaceIconButton()).buttonToolTip("分屏").accessibilityLabel("上下分屏")
-                    .disabled(model.selectedSession == nil)
-                Menu {
-                    Button("上下分屏") { model.split(.rows) }
-                    Button("左右分屏") { model.split(.columns) }
-                    if model.selectedWorkspace?.secondarySessionID != nil {
-                        Button("切换窗格") { model.perform(.nextPane) }
-                        Button("关闭当前窗格") { model.perform(.closePane) }
-                    }
-                } label: { Image(systemName: "chevron.down") }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().font(.system(size: 10)).foregroundStyle(WorkspaceAppearance.text).tint(WorkspaceAppearance.text).frame(width: 16, height: 32)
-                    .accessibilityLabel("分屏与窗格").disabled(model.selectedSession == nil)
+                splitControls
                 Button { model.selectedSession?.showFind() } label: { Image(systemName: "magnifyingglass") }
                     .buttonStyle(WorkspaceIconButton()).accessibilityLabel("查找终端内容").disabled(model.selectedSession == nil)
                 Button { model.filesVisible.toggle() } label: { Image(systemName: "sidebar.right") }
@@ -287,6 +334,81 @@ struct ContentView: View {
         }.padding(.trailing, 14).frame(height: WorkspaceAppearance.headerHeight).background(WorkspaceAppearance.panel)
     }
 
+    private var splitControls: some View {
+        let workspace = model.selectedWorkspace
+        let isSplit = workspace?.secondarySessionID != nil
+        let nextAxis: TerminalSplitAxis = workspace?.axis == .columns ? .rows : .columns
+        return HStack(spacing: 0) {
+            if isSplit {
+                Button { model.split(nextAxis) } label: {
+                    Label {
+                        Text("切换布局").font(.system(size: 13))
+                    } icon: {
+                        Image(systemName: nextAxis == .rows ? "rectangle.split.1x2" : "rectangle.split.2x1")
+                    }
+                }
+                .buttonStyle(WorkspaceIconButton(width: 91))
+                .buttonToolTip(nextAxis == .rows ? "切换为上下分屏" : "切换为左右分屏")
+                .accessibilityLabel("切换布局")
+            }
+            Menu {
+                Button("上下分屏") { model.split(.rows) }
+                Button("左右分屏") { model.split(.columns) }
+                if isSplit {
+                    Divider()
+                    Button("切换窗格") { model.focusNextPane() }
+                    Button("关闭当前窗格") { model.perform(.closePane) }
+                }
+            } label: {
+                if isSplit { Image(systemName: "chevron.down").font(.system(size: 11)) }
+                else {
+                    HStack(spacing: 5) {
+                        Image(systemName: "rectangle.split.1x2")
+                        Text("分屏").font(.system(size: 13))
+                        Image(systemName: "chevron.down").font(.system(size: 9))
+                    }
+                }
+            }
+            .menuStyle(.button).menuIndicator(.hidden)
+            .buttonStyle(WorkspaceIconButton(width: isSplit ? 32 : 84))
+            .fixedSize().tint(WorkspaceAppearance.text)
+            .accessibilityLabel(isSplit ? "分屏与窗格" : "分屏")
+            .buttonToolTip(isSplit ? "分屏与窗格" : "分屏")
+        }
+        .background(WorkspaceAppearance.inputFill, in: RoundedRectangle(cornerRadius: 5))
+        .overlay { RoundedRectangle(cornerRadius: 5).stroke(WorkspaceAppearance.inputBorder).allowsHitTesting(false) }
+        .disabled(model.selectedSession == nil)
+    }
+
+    @ViewBuilder private func tabMenu(_ workspace: TerminalWorkspace) -> some View {
+        Button("复制此会话") {
+            guard let current = model.workspaces.first(where: { $0.id == workspace.id }),
+                  let session = model.session(current.primarySessionID) else { return }
+            model.connect(session.profile)
+        }
+        Button("重新连接") {
+            guard let current = model.workspaces.first(where: { $0.id == workspace.id }),
+                  let session = reconnectablePane(in: current) else { return }
+            model.focus(session.id)
+            session.start()
+        }.disabled(reconnectablePane(in: workspace) == nil)
+        Divider()
+        Button("关闭此标签") { model.closeWorkspace(workspace) }
+        Button("关闭其他标签") {
+            model.closeOtherWorkspaces(keeping: workspace.id)
+        }.disabled(model.workspaces.count <= 1)
+        Button("关闭右侧标签") {
+            model.closeWorkspaces(model.workspaces.drop(while: { $0.id != workspace.id }).dropFirst().map(\.id))
+        }.disabled(model.workspaces.last?.id == workspace.id)
+    }
+
+    private func reconnectablePane(in workspace: TerminalWorkspace) -> TerminalSession? {
+        let panes = workspace.sessionIDs.compactMap { model.session($0) }
+        return panes.first(where: { $0.state == .failed })
+            ?? panes.first(where: { $0.state == .disconnected && $0.id == workspace.focusedSessionID })
+            ?? panes.first(where: { $0.state == .disconnected })
+    }
+
     private var workspaceTabs: some View {
         GeometryReader { geometry in
             ScrollViewReader { proxy in
@@ -294,9 +416,11 @@ struct ContentView: View {
                     HStack(spacing: 0) {
                         ForEach(model.workspaces) { workspace in
                             if let session = model.session(workspace.primarySessionID) {
-                                SessionTab(session: session, title: model.workspaceTitle(workspace), selected: workspace.id == model.selectedWorkspaceID,
+                                let state = TerminalWorkspace.tabState(primary: session.state, secondary: model.session(workspace.secondarySessionID)?.state)
+                                SessionTab(state: state, title: model.workspaceTitle(workspace), selected: workspace.id == model.selectedWorkspaceID,
                                            split: workspace.secondarySessionID != nil,
                                            select: { model.selectWorkspace(workspace.id) }, close: { model.closeWorkspace(workspace) })
+                                    .contextMenu { tabMenu(workspace) }
                                     .id(workspace.id)
                             }
                         }
@@ -337,8 +461,57 @@ struct ContentView: View {
     }
 }
 
+struct TransferDrawerDivider: View {
+    static let hitHeight: CGFloat = 13
+    let height: CGFloat
+    let limits: ClosedRange<CGFloat>
+    let resize: (CGFloat) -> Void
+    @State private var initialHeight: CGFloat?
+    @State private var hovered = false
+
+    var body: some View {
+        let emphasized = hovered || initialHeight != nil
+        ZStack {
+            Rectangle().fill(emphasized ? WorkspaceAppearance.accent.opacity(0.09) : WorkspaceAppearance.panel)
+                .overlay(alignment: .top) { WorkspaceAppearance.line.frame(height: 1) }
+            Capsule().fill(emphasized ? WorkspaceAppearance.accent : WorkspaceAppearance.secondary.opacity(0.45))
+                .frame(width: 38, height: 3)
+        }
+        .frame(height: Self.hitHeight)
+        .contentShape(Rectangle())
+        .onHover { over in
+            hovered = over
+            if over { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() }
+        }
+        .onDisappear { if hovered { NSCursor.arrow.set() } }
+        .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global).onChanged { drag in
+            if initialHeight == nil { initialHeight = height }
+            // 分隔条随抽屉移动，必须从拖动开始的全局位置计算位移。
+            resize(Self.draggedHeight(initial: initialHeight ?? height, verticalOffset: drag.translation.height, limits: limits))
+        }.onEnded { _ in initialHeight = nil })
+        .buttonToolTip("上下拖动调整抽屉高度")
+        .accessibilityLabel("调整传输抽屉高度")
+        .accessibilityAdjustableAction { direction in
+            resize(Self.draggedHeight(initial: height, verticalOffset: direction == .increment ? -20 : 20, limits: limits))
+        }
+    }
+
+    static func heightLimits(workspaceHeight: CGFloat, splitRows: Bool, showsFiles: Bool = false) -> ClosedRange<CGFloat> {
+        let limits = AppModel.transferDrawerHeightLimits
+        let minimumPaneHeight: CGFloat = splitRows ? 321 : 160
+        // 文件栏还需要空间放导航、表头和列表，不能只按终端最小高度计算。
+        let minimumContent = max(minimumPaneHeight, showsFiles ? 350 : 0)
+        let available = workspaceHeight - WorkspaceAppearance.headerHeight - 1 - hitHeight - minimumContent
+        return limits.lowerBound...min(limits.upperBound, max(limits.lowerBound, available))
+    }
+
+    static func draggedHeight(initial: CGFloat, verticalOffset: CGFloat, limits: ClosedRange<CGFloat>) -> CGFloat {
+        min(limits.upperBound, max(limits.lowerBound, initial - verticalOffset))
+    }
+}
+
 private struct SessionTab: View {
-    @ObservedObject var session: TerminalSession
+    let state: TerminalSession.State
     let title: String
     let selected: Bool
     let split: Bool
@@ -346,23 +519,24 @@ private struct SessionTab: View {
     let close: () -> Void
 
     var body: some View {
-        let pending = session.state == .connecting || session.state == .reconnecting
+        let pending = state == .connecting || state == .reconnecting
         HStack(spacing: 6) {
             Button(action: select) {
                 HStack(spacing: 8) {
                     if pending {
                         ProgressView().controlSize(.small).scaleEffect(0.65).frame(width: 10, height: 10).accessibilityHidden(true)
                     } else {
-                        Circle().fill(session.state == .connected ? Color.green : session.state == .failed ? WorkspaceAppearance.accent : WorkspaceAppearance.secondary).frame(width: 7, height: 7)
+                        Circle().fill(state == .connected ? Color.green : state == .failed ? WorkspaceAppearance.accent : WorkspaceAppearance.secondary).frame(width: 7, height: 7)
                     }
                     Text(title).font(.system(size: 15, weight: .regular)).lineLimit(1)
                     if pending {
-                        Text(session.state == .reconnecting ? "重连中" : "连接中")
+                        Text(state == .reconnecting ? "重连中" : "连接中")
                             .font(.system(size: 11)).foregroundStyle(WorkspaceAppearance.accent).fixedSize()
                     }
                     if split { Image(systemName: "rectangle.split.2x1").font(.caption) }
                 }.frame(maxWidth: .infinity, alignment: .leading).frame(height: WorkspaceAppearance.headerHeight - 5).contentShape(Rectangle())
             }.buttonStyle(.plain)
+                .accessibilityValue(state == .failed ? "连接出现异常" : "")
             Button(action: close) { Image(systemName: "xmark").font(.system(size: 13)) }
                 .buttonStyle(WorkspaceIconButton())
                 .accessibilityLabel("关闭 \(title) 标签")

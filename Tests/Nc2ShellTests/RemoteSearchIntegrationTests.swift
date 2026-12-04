@@ -27,6 +27,31 @@ final class RemoteSearchIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testFilterPrefillsSearchAndWaitsForSubmission() async throws {
+        let (session, client, root) = try await connected()
+        let files = session.files
+        defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let target = try write(root, "nested/Release notes.txt")
+        files.browse(root.path)
+        try await eventually { files.locationValidated && files.path == root.path }
+        files.browser.query = "Release notes"
+        files.browser.showHidden = true
+
+        XCTAssertTrue(files.prepareSearch(initialQuery: files.browser.query))
+        XCTAssertEqual(files.search.query, "Release notes")
+        XCTAssertEqual(files.search.directory, root.path)
+        XCTAssertTrue(files.search.includeHidden)
+        XCTAssertFalse(files.search.isRunning)
+        XCTAssertTrue(files.search.snapshot.matches.isEmpty)
+        files.search.start()
+        try await eventually { !files.search.isRunning }
+        XCTAssertEqual(files.search.snapshot.matches.map(\.path), [target.path])
+
+        XCTAssertTrue(files.prepareSearch())
+        XCTAssertEqual(files.search.query, "", "从原搜索菜单打开时仍使用空查询")
+    }
+
+    @MainActor
     func testNestedNamesHiddenAndLinksUseFullPathsWithoutFollowingLinks() async throws {
         let (session, client, root) = try await connected()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }

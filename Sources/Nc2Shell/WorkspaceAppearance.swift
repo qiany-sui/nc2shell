@@ -16,6 +16,26 @@ enum WorkspaceAppearance {
     static let inputBorder = Color(red: 58 / 255, green: 62 / 255, blue: 68 / 255)
 }
 
+/// 自绘进度填充，避免 macOS 原生进度条在窗口失焦时把品牌色替换成灰色。
+struct WorkspaceTransferProgressStyle: ProgressViewStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        GeometryReader { geometry in
+            Capsule().fill(Color.white.opacity(0.16))
+                .overlay(alignment: .leading) {
+                    Capsule().fill(WorkspaceAppearance.accent)
+                        .frame(width: geometry.size.width * min(1, max(0, configuration.fractionCompleted ?? 0)))
+                }
+        }
+    }
+}
+
+enum WorkspaceTransferSpeed {
+    static func formatted(_ bytesPerSecond: Double) -> String {
+        let bytes = Int64(exactly: bytesPerSecond.rounded(.towardZero)) ?? Int64.max
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) + "/s"
+    }
+}
+
 extension View {
     func buttonToolTip(_ message: String) -> some View {
         overlay {
@@ -44,13 +64,16 @@ private struct WorkspaceButtonToolTip: NSViewRepresentable {
 
 struct WorkspaceIconButton: ButtonStyle {
     var foreground: Color? = nil
+    var width: CGFloat = 32
+
     func makeBody(configuration: Configuration) -> some View {
-        Content(configuration: configuration, foreground: foreground)
+        Content(configuration: configuration, foreground: foreground, width: width)
     }
 
     private struct Content: View {
         let configuration: ButtonStyle.Configuration
         let foreground: Color?
+        let width: CGFloat
         @Environment(\.isEnabled) private var enabled
         @State private var hovered = false
 
@@ -58,7 +81,7 @@ struct WorkspaceIconButton: ButtonStyle {
             configuration.label
                 .font(.system(size: 17, weight: .regular))
                 .foregroundStyle(enabled ? (foreground ?? WorkspaceAppearance.text) : (foreground?.opacity(0.45) ?? WorkspaceAppearance.secondary.opacity(0.65)))
-                .frame(width: 32, height: 32)
+                .frame(width: width, height: 32)
                 .background(enabled && configuration.isPressed ? (foreground?.opacity(0.12) ?? Color.white.opacity(0.1)) :
                                 enabled && hovered ? (foreground?.opacity(0.06) ?? WorkspaceAppearance.selected) : .clear,
                             in: RoundedRectangle(cornerRadius: 5))

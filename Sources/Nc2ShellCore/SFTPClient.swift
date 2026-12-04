@@ -775,6 +775,11 @@ public final class SFTPClient: @unchecked Sendable {
         TransferCheckpoint.copyName(name, directory: directory, index: index)
     }
 
+    private static func conflictModificationTime(_ seconds: TimeInterval?) -> UInt32? {
+        // 冲突界面按 SFTP v3 的整秒展示，保留未知或超出范围的本地时间。
+        seconds.flatMap { UInt32(exactly: $0.rounded(.down)) }
+    }
+
     private func relocate(_ file: RemoteFile, from directory: String, toDirectory: String, copying: Bool,
                           resolver: @escaping TransferConflictResolver, progress: @escaping Progress) async throws -> TransferResult {
         try RemoteFile.validateName(file.name)
@@ -841,7 +846,10 @@ public final class SFTPClient: @unchecked Sendable {
             try requireTransferable(destination, at: target)
             let choice = try resolve(TransferConflict(sourcePath: source, destinationPath: target,
                                                       sourceIsDirectory: item.kind == .directory, destinationIsDirectory: destination.kind == .directory,
-                                                      canKeepBoth: true), with: resolver)
+                                                      canKeepBoth: true, sourceSize: item.conflictSize,
+                                                      destinationSize: destination.conflictSize,
+                                                      sourceModifiedTime: item.conflictModifiedTime,
+                                                      destinationModifiedTime: destination.conflictModifiedTime), with: resolver)
             try validateLocation()
             try requireDirectory(sourceParent); try requireDirectory(parent)
             try requireRemoteSnapshot(item, at: source); try requireRemoteSnapshot(destination, at: target)
@@ -948,7 +956,10 @@ public final class SFTPClient: @unchecked Sendable {
             try requireTransferable(item, at: target)
             let choice = try resolve(TransferConflict(sourcePath: local.path, destinationPath: target,
                                                       sourceIsDirectory: source.isDirectory, destinationIsDirectory: item.kind == .directory,
-                                                      canKeepBoth: true), with: resolver)
+                                                      canKeepBoth: true, sourceSize: source.conflictSize,
+                                                      destinationSize: item.conflictSize,
+                                                      sourceModifiedTime: source.conflictModifiedTime,
+                                                      destinationModifiedTime: item.conflictModifiedTime), with: resolver)
             try requireDirectory(parent)
             try requireRemoteSnapshot(item, at: target)
             if choice == .skip { skipped += 1; return }
@@ -1012,16 +1023,20 @@ public final class SFTPClient: @unchecked Sendable {
 
     private struct LocalSnapshot: Equatable {
         let type: FileAttributeType
-        let size: UInt64
+        let size: UInt64?
         let inode: UInt64
         let modified: Date?
         var isDirectory: Bool { type == .typeDirectory }
+        var conflictSize: UInt64? { isDirectory ? nil : size }
+        var conflictModifiedTime: UInt32? {
+            isDirectory ? nil : SFTPClient.conflictModificationTime(modified?.timeIntervalSince1970)
+        }
     }
 
     private func localSnapshot(_ url: URL) throws -> LocalSnapshot {
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         return LocalSnapshot(type: attrs[.type] as? FileAttributeType ?? .typeUnknown,
-                             size: (attrs[.size] as? NSNumber)?.uint64Value ?? 0,
+                             size: (attrs[.size] as? NSNumber)?.uint64Value,
                              inode: (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0,
                              modified: attrs[.modificationDate] as? Date)
     }
@@ -1057,7 +1072,10 @@ public final class SFTPClient: @unchecked Sendable {
             try requireLocalTransferable(item, at: target)
             let choice = try resolve(TransferConflict(sourcePath: remote, destinationPath: target.path,
                                                       sourceIsDirectory: source.kind == .directory, destinationIsDirectory: item.isDirectory,
-                                                      canKeepBoth: canKeepBoth), with: resolver)
+                                                      canKeepBoth: canKeepBoth, sourceSize: source.conflictSize,
+                                                      destinationSize: item.conflictSize,
+                                                      sourceModifiedTime: source.conflictModifiedTime,
+                                                      destinationModifiedTime: item.conflictModifiedTime), with: resolver)
             try requireLocalSnapshot(item, at: target)
             guard parent.resolvingSymlinksInPath() == canonicalParent else { throw SFTPError.message("本地目标目录已变化。") }
             if choice == .skip { skipped += 1; return }
@@ -1122,6 +1140,11 @@ public final class SFTPClient: @unchecked Sendable {
     }
 }
 
+
+private extension RemoteFile {
+    var conflictSize: UInt64? { kind == .file && hasSize ? size : nil }
+    var conflictModifiedTime: UInt32? { kind == .file ? modifiedTime : nil }
+}
 
 // 检查点分支独立于原有无状态 API，恢复时只写本任务的隐藏暂存内容。
 extension SFTPClient {
@@ -1373,8 +1396,13 @@ extension SFTPClient {
             let previous = try resumeSnapshot(requested, remote: upload, content: true, depth: depth, includePermissions: checkpoint.attributes.isEnabled)
             var target = requested, choice = "new", existing = previous
             if let previous {
-                let selected = try resolve(TransferConflict(sourcePath: source, destinationPath: requested, sourceIsDirectory: currentSource.directory,
-                                                            destinationIsDirectory: previous.directory, canKeepBoth: canKeepBoth), with: resolver)
+                let selected = try resolve(TransferConflict(sourcePath: source, destinationPath: requested,
+                                                            sourceIsDirectory: currentSource.directory, destinationIsDirectory: previous.directory,
+                                                            canKeepBoth: canKeepBoth,
+                                                            sourceSize: currentSource.directory ? nil : currentSource.size,
+                                                            destinationSize: previous.directory ? nil : previous.size,
+                                                            sourceModifiedTime: currentSource.directory ? nil : Self.conflictModificationTime(currentSource.modified),
+                                                            destinationModifiedTime: previous.directory ? nil : Self.conflictModificationTime(previous.modified)), with: resolver)
                 try requireResumeSnapshot(currentSource, at: source, remote: !upload, content: upload)
                 try requireResumeSnapshot(previous, at: requested, remote: upload, content: true)
                 switch selected {

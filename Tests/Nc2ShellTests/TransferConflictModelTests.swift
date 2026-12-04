@@ -41,21 +41,67 @@ final class TransferConflictModelTests: XCTestCase {
     }
 
     @MainActor
-    func testUploadConflictKeepsSourceDirectoryWhileFollowingChanges() async throws {
+    func testUploadConflictUsesCapturedTargetIfFollowingChangesBeforeDisplay() async throws {
         var reply: TransferConflictPrompt.Reply?
         let (session, model, root) = try await connected { _, _, respond in reply = respond; return {} }
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("local/a.txt")
         try Data("new".utf8).write(to: source)
         try Data("old".utf8).write(to: root.appendingPathComponent("remote/a.txt"))
+
+        var blockerReply: TransferConflictPrompt.Reply?
+        let blocker = TransferConflictPrompt(server: "隔离弹窗") { _, _, respond in blockerReply = respond; return {} }
+        defer { blocker.cancel() }
+        let blockerTask = Task {
+            try await blocker.resolve(TransferConflict(sourcePath: "/source/a", destinationPath: "/target/a",
+                                                       sourceIsDirectory: false, destinationIsDirectory: false, canKeepBoth: true))
+        }
+        try await eventually { blockerReply != nil }
         model.upload([source], expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
+        try await eventually { model.transferItems.last?.isWaitingForConflict == true }
+        XCTAssertNil(reply)
+        let next = root.appendingPathComponent("next").path
+        model.follow(next)
+        try await eventually { model.path == next && model.locationValidated }
+        try XCTUnwrap(blockerReply)(.skip, false)
+        _ = try await blockerTask.value
         try await eventually { reply != nil }
-        model.follow(root.appendingPathComponent("next").path)
         try XCTUnwrap(reply)(.keepBoth, false)
         try await eventually { model.canTransfer }
-        XCTAssertEqual(model.path, root.appendingPathComponent("next").path)
+        XCTAssertEqual(model.path, next)
+        XCTAssertEqual(model.transferItems.last?.state, .completed)
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("remote/a.txt")), "old")
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("remote/a (2).txt")), "new")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("next/a.txt").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("next/a (2).txt").path))
+    }
+
+    @MainActor
+    func testUploadConflictRejectsPendingDecisionAfterFollowingRoundTrip() async throws {
+        var reply: TransferConflictPrompt.Reply?
+        let (session, model, root) = try await connected { _, _, respond in reply = respond; return {} }
+        defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("local/a.txt")
+        let target = root.appendingPathComponent("remote/a.txt")
+        try Data("new".utf8).write(to: source)
+        try Data("old".utf8).write(to: target)
+
+        let original = model.path
+        let next = root.appendingPathComponent("next").path
+        model.upload([source], expectedPath: original, connectionID: model.connectionID, revision: model.locationRevision)
+        try await eventually { reply != nil }
+        let revision = model.locationRevision
+        model.follow(next)
+        try await eventually { model.path == next && model.locationValidated }
+        model.follow(original)
+        try await eventually { model.path == original && model.locationValidated }
+        XCTAssertNotEqual(model.locationRevision, revision)
+        try XCTUnwrap(reply)(.keepBoth, true)
+        try await eventually { model.canTransfer }
+        XCTAssertEqual(model.transferItems.last?.state, .failed)
+        XCTAssertTrue(model.transferItems.last?.detail?.contains("目录") == true)
+        XCTAssertEqual(try String(contentsOf: target), "old")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("remote/a (2).txt").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("next/a.txt").path))
     }
 

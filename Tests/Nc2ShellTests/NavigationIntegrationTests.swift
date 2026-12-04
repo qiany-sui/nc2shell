@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 import Nc2ShellCore
 @testable import Nc2Shell
@@ -20,6 +22,64 @@ final class NavigationIntegrationTests: XCTestCase {
         model.connect(profile: profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.appendingPathComponent("a").path)
         try await eventually { model.canTransfer }
         return (session, model, root)
+    }
+
+    @MainActor
+    func testSameDirectoryRefreshKeepsExistingSelectionAndRejectsStaleOperations() async throws {
+        let (session, model, root) = try await connected()
+        defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let a = root.appendingPathComponent("a")
+        let keep = a.appendingPathComponent("keep.txt"), remove = a.appendingPathComponent("remove.txt")
+        let b = root.appendingPathComponent("b")
+        for file in [keep, remove, b.appendingPathComponent("keep.txt")] {
+            try Data([1]).write(to: file)
+        }
+        model.refresh()
+        try await eventually { model.locationValidated && model.files.count == 2 }
+
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 355, height: 530),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: RemoteFilesView(session: session, model: model))
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.contentView = nil; window.close() }
+        try await eventually { self.fileTable(in: host)?.numberOfRows == 2 }
+        let table = try XCTUnwrap(fileTable(in: host))
+        table.selectRowIndexes(IndexSet(integersIn: 0..<2), byExtendingSelection: false)
+        let revision = model.locationRevision, connection = model.connectionID
+
+        try FileManager.default.removeItem(at: remove)
+        model.refresh()
+        XCTAssertTrue(model.isLoading)
+        XCTAssertTrue(model.files.isEmpty)
+        XCTAssertNotEqual(model.locationRevision, revision)
+        try await eventually { model.locationValidated && table.numberOfRows == 1 }
+        XCTAssertEqual(table.selectedRowIndexes, IndexSet(integer: 0))
+        model.upload([keep], expectedPath: a.path, connectionID: connection, revision: revision)
+        XCTAssertTrue(model.transferItems.isEmpty)
+        XCTAssertTrue(model.error?.contains("目录列表已变化") == true)
+
+        model.browse(b.path)
+        try await eventually { model.locationValidated && model.path == b.path && table.numberOfRows == 1 }
+        XCTAssertTrue(table.selectedRowIndexes.isEmpty, "新目录即使有同名文件也不得恢复旧选中")
+
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        model.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: b.path)
+        try await eventually { model.locationValidated && model.path == b.path && self.fileTable(in: host)?.numberOfRows == 1 }
+        let reconnectedTable = try XCTUnwrap(fileTable(in: host))
+        XCTAssertNotEqual(model.connectionID, connection)
+        XCTAssertTrue(reconnectedTable.selectedRowIndexes.isEmpty, "重连后不能保留旧连接中的选中项")
+    }
+
+    @MainActor
+    private func fileTable(in view: NSView) -> NSTableView? {
+        if let table = view as? NSTableView { return table }
+        for child in view.subviews {
+            if let table = fileTable(in: child) { return table }
+        }
+        return nil
     }
 
     @MainActor

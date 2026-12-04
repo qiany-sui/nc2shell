@@ -171,8 +171,16 @@ final class RemoteFilesModel: ObservableObject {
     }
 
     func makeConflictPrompt() -> TransferConflictPrompt {
-        if let conflictPresenter { return TransferConflictPrompt(server: server, present: conflictPresenter) }
-        return TransferConflictPrompt(server: server)
+        TransferConflictPrompt(server: server, captureDecisionCheck: { [weak self] in
+            guard let self else { return { false } }
+            let location = RemoteFileDialogLocation(self)
+            return { [weak self] in
+                guard let self else { return false }
+                // 传输已有自己的来源和目标，弹窗只校验展示之后是否又切换或刷新了面板。
+                return isConnected && connectionID == location.connectionID && locationRevision == location.revision
+                    && path.utf8.elementsEqual(location.directory.utf8)
+            }
+        }, present: conflictPresenter)
     }
 
     var canEnqueue: Bool { isConnected && locationValidated && !isLoading && !isManagingFiles && !isPreparingUpload }
@@ -282,9 +290,11 @@ final class RemoteFilesModel: ObservableObject {
         return true
     }
 
-    func prepareSearch() -> Bool {
-        guard isConnected, locationValidated, !isLoading, !isManagingFiles else { return false }
-        search.prepare(directory: path, includeHidden: browser.showHidden)
+    var canSearch: Bool { isConnected && locationValidated && !isLoading && !isManagingFiles }
+
+    func prepareSearch(initialQuery: String = "") -> Bool {
+        guard canSearch else { return false }
+        search.prepare(directory: path, includeHidden: browser.showHidden, initialQuery: initialQuery)
         return true
     }
 
@@ -688,6 +698,8 @@ final class RemoteFilesModel: ObservableObject {
 
     private func finishQueuedTransfer(_ id: UUID, error: Error?, detail: String? = nil) {
         guard let item = transferItems.first(where: { $0.id == id }), let work = transferWork[id], !item.state.isFinished else { return }
+        // 取消未开始的排队项时，任务数组不会变，但紧凑卡片需要更新未结束数量。
+        objectWillChange.send()
         item.state = error == nil ? .completed : work.cancelRequested ? .cancelled : .failed
         item.detail = error?.localizedDescription ?? detail
         item.isEstimating = false; item.isWaitingForConflict = false; item.resetSpeed()

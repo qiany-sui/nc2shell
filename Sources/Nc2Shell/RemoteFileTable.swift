@@ -5,6 +5,7 @@ import Nc2ShellCore
 struct RemoteFileTable: NSViewRepresentable {
     let model: RemoteFilesModel
     let displayedFiles: [RemoteFile]
+    let showModifiedTime: Bool
     @Binding var selection: Set<String>
     @Binding var isDropTargeted: Bool
     let download: ([RemoteFile]) -> Void
@@ -14,14 +15,22 @@ struct RemoteFileTable: NSViewRepresentable {
     let properties: (RemoteFile) -> Void
     let copyPaths: ([RemoteFile]) -> Void
     let relocate: ([RemoteFile], Bool) -> Void
+    let upload: () -> Void
+    let copyCurrentPath: () -> Void
+
+    private static let valueColumnID = NSUserInterfaceItemIdentifier("value")
+
+    static func valueColumnWidth(showModifiedTime: Bool) -> CGFloat { showModifiedTime ? 116 : 88 }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
         let table = FileTableView()
         let name = NSTableColumn(identifier: .init("name")); name.minWidth = 100; name.width = 230
-        let size = NSTableColumn(identifier: .init("size")); size.width = 88; size.minWidth = 88; size.maxWidth = 88
-        table.addTableColumn(name); table.addTableColumn(size)
+        let value = NSTableColumn(identifier: Self.valueColumnID)
+        value.resizingMask = []
+        value.width = Self.valueColumnWidth(showModifiedTime: showModifiedTime)
+        table.addTableColumn(name); table.addTableColumn(value)
         table.headerView = nil; table.style = .fullWidth; table.rowHeight = 41
         table.intercellSpacing = NSSize(width: 0, height: 1)
         table.backgroundColor = NSColor(WorkspaceAppearance.panel)
@@ -47,11 +56,16 @@ struct RemoteFileTable: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let coordinator = context.coordinator
+        let columnChanged = coordinator.parent.showModifiedTime != showModifiedTime
         coordinator.parent = self
         guard let table = coordinator.table else { return }
         coordinator.isUpdating = true
         defer { coordinator.isUpdating = false }
-        if coordinator.files != displayedFiles {
+        if columnChanged, let value = table.tableColumn(withIdentifier: Self.valueColumnID) {
+            value.width = Self.valueColumnWidth(showModifiedTime: showModifiedTime)
+            table.sizeToFit()
+        }
+        if coordinator.files != displayedFiles || columnChanged {
             coordinator.files = displayedFiles
             table.reloadData()
         }
@@ -66,6 +80,14 @@ struct RemoteFileTable: NSViewRepresentable {
         weak var table: NSTableView?
         var isUpdating = false
         private var dragWriters: [Int: RemoteDownloadPromise] = [:]
+        private static let modifiedTimeFormatter: DateFormatter = {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.timeZone = .autoupdatingCurrent
+            formatter.dateFormat = "MM-dd HH:mm"
+            return formatter
+        }()
         init(_ parent: RemoteFileTable) { self.parent = parent }
 
         func numberOfRows(in tableView: NSTableView) -> Int { files.count }
@@ -75,7 +97,7 @@ struct RemoteFileTable: NSViewRepresentable {
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             guard files.indices.contains(row), let column = tableColumn else { return nil }
             let file = files[row]
-            if column.identifier.rawValue == "size" {
+            if column.identifier == RemoteFileTable.valueColumnID {
                 let cell: NSTableCellView
                 if let reused = tableView.makeView(withIdentifier: column.identifier, owner: self) as? NSTableCellView { cell = reused }
                 else {
@@ -92,7 +114,13 @@ struct RemoteFileTable: NSViewRepresentable {
                         label.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
                     ])
                 }
-                cell.textField?.stringValue = file.kind == .file ? (file.hasSize ? ByteCountFormatter.string(fromByteCount: Int64(clamping: file.size), countStyle: .file) : "未知") : "—"
+                if parent.showModifiedTime {
+                    cell.textField?.stringValue = file.modifiedTime.map {
+                        Self.modifiedTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval($0)))
+                    } ?? "—"
+                } else {
+                    cell.textField?.stringValue = file.kind == .file ? (file.hasSize ? ByteCountFormatter.string(fromByteCount: Int64(clamping: file.size), countStyle: .file) : "未知") : "—"
+                }
                 return cell
             }
             let cell: NSTableCellView
@@ -175,6 +203,17 @@ struct RemoteFileTable: NSViewRepresentable {
 
         @objc private func createDirectoryClicked() { if parent.model.canManageFiles { parent.createDirectory() } }
 
+        @objc private func uploadClicked() { if parent.model.canEnqueue { parent.upload() } }
+
+        @objc private func refreshClicked() { if canRefresh { parent.model.refresh() } }
+
+        @objc private func toggleHiddenFiles() { parent.model.browser.showHidden.toggle() }
+
+        @objc private func copyCurrentPathClicked() { if canCopyCurrentPath { parent.copyCurrentPath() } }
+
+        private var canRefresh: Bool { parent.model.isConnected && !parent.model.isLoading && !parent.model.isManagingFiles }
+        private var canCopyCurrentPath: Bool { parent.model.isConnected && parent.model.locationValidated }
+
         @objc private func renameClicked() {
             let selected = selectedFiles
             guard selected.count == 1, parent.model.canManage(selected), let file = selected.first else { return }
@@ -206,7 +245,10 @@ struct RemoteFileTable: NSViewRepresentable {
             menu.removeAllItems()
             let create = menu.addItem(withTitle: "新建文件夹…", action: #selector(createDirectoryClicked), keyEquivalent: "")
             create.target = self; create.isEnabled = parent.model.canManageFiles
-            guard let table, files.indices.contains(table.clickedRow) else { return }
+            guard let table, files.indices.contains(table.clickedRow) else {
+                addDirectoryMenuItems(to: menu)
+                return
+            }
             if !table.selectedRowIndexes.contains(table.clickedRow) {
                 table.selectRowIndexes(IndexSet(integer: table.clickedRow), byExtendingSelection: false)
             }
@@ -236,6 +278,18 @@ struct RemoteFileTable: NSViewRepresentable {
             let title = selected.count > 1 ? "删除 \(selected.count) 项…" : "删除…"
             let delete = menu.addItem(withTitle: title, action: #selector(deleteClicked), keyEquivalent: "")
             delete.target = self; delete.isEnabled = parent.model.canManage(selected)
+        }
+
+        private func addDirectoryMenuItems(to menu: NSMenu) {
+            let upload = menu.addItem(withTitle: "上传文件…", action: #selector(uploadClicked), keyEquivalent: "")
+            upload.target = self; upload.isEnabled = parent.model.canEnqueue
+            let refresh = menu.addItem(withTitle: "刷新", action: #selector(refreshClicked), keyEquivalent: "")
+            refresh.target = self; refresh.isEnabled = canRefresh
+            menu.addItem(.separator())
+            let hidden = menu.addItem(withTitle: "显示隐藏文件", action: #selector(toggleHiddenFiles), keyEquivalent: "")
+            hidden.target = self; hidden.state = parent.model.browser.showHidden ? .on : .off
+            let copy = menu.addItem(withTitle: "复制当前目录路径", action: #selector(copyCurrentPathClicked), keyEquivalent: "")
+            copy.target = self; copy.isEnabled = canCopyCurrentPath
         }
     }
 }

@@ -40,27 +40,34 @@ struct WorkspaceFormSection<Content: View>: View {
 
 struct WorkspaceFormFieldStyle: ViewModifier {
     var height: CGFloat = 36
+    var focus: FocusState<Bool>.Binding? = nil
     @FocusState private var focused: Bool
 
     func body(content: Content) -> some View {
-        content.textFieldStyle(.plain).font(.system(size: 13))
-            .focused($focused).padding(.horizontal, 10).frame(height: height)
+        let fieldFocus = focus ?? $focused
+        return content.textFieldStyle(.plain).font(.system(size: 13))
+            .focused(fieldFocus).padding(.horizontal, 10).frame(height: height)
             .background(Color(nsColor: WorkspaceAppearance.terminal).opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6)
-                .stroke(focused ? WorkspaceAppearance.accent : WorkspaceAppearance.inputBorder, lineWidth: 1))
+                .stroke(fieldFocus.wrappedValue ? WorkspaceAppearance.accent : WorkspaceAppearance.inputBorder, lineWidth: 1))
     }
 }
 
 struct WorkspaceFormButtonStyle: ButtonStyle {
     var primary = false
+    var destructive = false
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: 13, weight: primary ? .medium : .regular))
+        let foreground = destructive ? Color(red: 1, green: 0.70, blue: 0.67) :
+            (primary ? Color(nsColor: WorkspaceAppearance.terminal) : WorkspaceAppearance.text)
+        let background = destructive ? Color.red.opacity(0.10) : (primary ? WorkspaceAppearance.accent : WorkspaceAppearance.selected)
+        let border = destructive ? Color.red.opacity(0.30) : (primary ? Color.clear : WorkspaceAppearance.inputBorder)
+        return configuration.label.font(.system(size: 13, weight: primary ? .medium : .regular))
             .padding(.horizontal, 16).frame(height: 36)
-            .foregroundStyle(primary ? Color(nsColor: WorkspaceAppearance.terminal) : WorkspaceAppearance.text)
-            .background(primary ? WorkspaceAppearance.accent : WorkspaceAppearance.selected, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(primary ? Color.clear : WorkspaceAppearance.inputBorder, lineWidth: 1))
+            .foregroundStyle(foreground)
+            .background(background, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(border, lineWidth: 1))
             .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.7 : 1)
     }
 }
@@ -158,7 +165,11 @@ struct WorkspaceSettingsView: View {
     private func save() {
         NSApp.keyWindow?.makeFirstResponder(nil)
         do { _ = try draft.terminal.validated() }
-        catch { page = .shortcuts; self.error = error.localizedDescription; return }
+        catch {
+            page = error is TerminalPreferences.DisplayValidationError ? .terminal : .shortcuts
+            self.error = error.localizedDescription
+            return
+        }
         do {
             let transfer = try draft.transfer.validated()
             try model.saveSettings(terminal: draft.terminal, transfer: transfer, controller: transferSettings)

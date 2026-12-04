@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import Combine
 import Nc2ShellCore
 @testable import Nc2Shell
 
@@ -21,6 +22,38 @@ final class TransferQueueFeedbackIntegrationTests: XCTestCase {
         model.connect(profile: profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.appendingPathComponent("remote").path)
         try await eventually { model.canTransfer }
         return (session, model, root)
+    }
+
+    @MainActor
+    func testCompactTransferBadgeTracksOtherUnfinishedTasksAfterQueuedCancellation() async throws {
+        let (session, model, root) = try await connected()
+        defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("local/source")
+        try Data([1]).write(to: source)
+        func enqueue() throws -> TransferQueueItem {
+            model.upload([source], expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
+            return try XCTUnwrap(model.transferItems.last)
+        }
+        let completed = try enqueue()
+        try await eventually { model.canTransfer }
+        XCTAssertEqual(completed.state, .completed)
+        let first = try enqueue()
+        model.pauseTransfer(first.id)
+        let queued = try enqueue()
+        let other = try enqueue()
+        let card = CompactTransferView(item: first, model: model, summary: nil, showTransfers: {})
+        XCTAssertEqual(card.additionalTransferLabel, "+2 项进行中/排队")
+
+        var changed = false
+        let observation = model.objectWillChange.sink { changed = true }
+        defer { observation.cancel() }
+        model.cancelQueuedTransfer(queued.id)
+        XCTAssertTrue(changed, "只取消后台排队项也必须通知紧凑卡片刷新")
+        XCTAssertEqual(card.additionalTransferLabel, "+1 项进行中/排队")
+        model.cancelQueuedTransfer(other.id)
+        XCTAssertNil(card.additionalTransferLabel)
+        model.cancelQueuedTransfer(first.id)
+        try await eventually { first.state.isFinished }
     }
 
     @MainActor

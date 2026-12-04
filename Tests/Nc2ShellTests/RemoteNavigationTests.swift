@@ -4,6 +4,22 @@ import Combine
 
 final class RemoteNavigationTests: XCTestCase {
     @MainActor
+    func testRecentDirectoriesFollowConfirmedVisitOrderAndSurviveHistoryBranch() throws {
+        let navigation = RemoteNavigationState()
+        navigation.commit("/a")
+        navigation.commit("/b")
+        navigation.commit("/c")
+        navigation.commit("/b", target: try XCTUnwrap(navigation.backTarget))
+        navigation.commit("/d")
+        XCTAssertEqual(navigation.paths, ["/a", "/b", "/d"])
+        XCTAssertEqual(navigation.recentPaths, ["/d", "/b", "/c", "/a"])
+        navigation.commit("/d")
+        XCTAssertEqual(navigation.recentPaths, ["/d", "/b", "/c", "/a"])
+        navigation.reset()
+        XCTAssertTrue(navigation.recentPaths.isEmpty)
+    }
+
+    @MainActor
     func testHistoryMovesOnlyAfterSuccessfulCommit() throws {
         let navigation = RemoteNavigationState()
         XCTAssertFalse(navigation.canGoBack)
