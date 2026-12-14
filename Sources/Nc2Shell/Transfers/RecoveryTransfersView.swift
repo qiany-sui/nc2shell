@@ -55,7 +55,10 @@ struct RecoveryTransfersView: View {
             HStack {
                 Image(systemName: record.direction == .upload ? "arrow.up.doc" : "arrow.down.doc")
                 Text(record.name).lineLimit(1)
-                Text("\(record.roots.count) 项").font(.caption).foregroundStyle(.secondary)
+                // 批量任务名已包含项数，单项任务名是原文件名。
+                if record.roots.count == 1 {
+                    Text("1 项").font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
                 if let session {
                     if record.cleanupStartedAt == nil {
