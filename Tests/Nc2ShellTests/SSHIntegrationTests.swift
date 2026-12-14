@@ -1,31 +1,15 @@
 import XCTest
 import AppKit
 import SwiftUI
-import Nc2ShellCore
+@testable import Nc2ShellCore
 @testable import Nc2Shell
 
 final class SSHIntegrationTests: XCTestCase {
-    struct Fixture: Decodable {
-        let port: Int
-        let key: String
-        let knownHosts: String
-        let wrongKnownHosts: String
-        let password: String
-        let directory: String
-    }
-
-    private func fixture() throws -> Fixture {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else {
-            throw XCTSkip("运行 scripts/integration-smoke.py 才会启用隔离 SSH 联调")
-        }
-        return try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-    }
-
     @MainActor
-    private func session(_ fixture: Fixture, password: Bool = false, wrongHostKey: Bool = false, username: String? = nil) -> TerminalSession {
+    private func session(_ fixture: LoopbackFixture, password: Bool = false, wrongHostKey: Bool = false, username: String? = nil, environment: SessionEnvironment? = nil) -> TerminalSession {
         let profile = ConnectionProfile(name: "隔离测试", host: "127.0.0.1", port: fixture.port,
                                         username: username ?? (password ? "password-test" : "key-test"), identityFile: password ? "" : fixture.key)
-        return TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, controlPath in
+        return TerminalSession(profile: profile, environment: environment ?? makeTestEnvironment()) { profile, controlPath in
             // 只替换测试环境的主机信任文件，仍走真实 OpenSSH、PTY 和产品参数构造。
             let isolated = ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(wrongHostKey ? fixture.wrongKnownHosts : fixture.knownHosts)",
                             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes",
@@ -37,7 +21,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testKeyLoginCommandResizeDirectoryCtrlCAndReconnect() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let session = session(fixture)
         defer { session.disconnect() }
         session.start()
@@ -47,7 +31,7 @@ final class SSHIntegrationTests: XCTestCase {
         try await eventually { self.output(session).contains("SSH_OK_中文") }
 
         session.terminal.setFrameSize(NSSize(width: 1000, height: 650))
-        let size = session.getWindowSize()
+        let size = session.adapter.getWindowSize()
         send("stty size\r", to: session)
         try await eventually { self.output(session).contains("\(size.ws_row) \(size.ws_col)") }
 
@@ -75,7 +59,7 @@ final class SSHIntegrationTests: XCTestCase {
         send("printf 'AFTER_%s\\n' VIM\r", to: session)
         try await eventually { self.output(session).contains("AFTER_VIM") }
 
-        let oldPID = session.process?.shellPid
+        let oldPID = session.runtime.process?.shellPid
         session.files.setFollowing(false)
         session.disconnect()
         try await eventually { !session.isRunning }
@@ -91,7 +75,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testAutomaticZshFollowingIncludesStartupDirectoryAndPreservesPromptHook() async throws {
-        let fixture = try fixture(), session = session(fixture, username: "zsh-test")
+        let fixture = try loopbackFixture(), session = session(fixture, username: "zsh-test")
         session.start()
         defer { session.disconnect() }
         try await eventually { session.state == .connected && session.files.locationValidated && session.files.reportedPath != nil }
@@ -105,12 +89,17 @@ final class SSHIntegrationTests: XCTestCase {
         send("printf 'STARTUPS_%s\\n' \"$NC2_STARTUPS\"\r", to: session)
         try await eventually { self.output(session).contains("STARTUPS_2") }
         XCTAssertFalse(output(session).contains("__nc2_report()"))
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.directory + "/startup-temporary").isEmpty)
+        // 在会话仍存活时核对实际目录，避免把其他断线会话的 Bash 暂存算到当前 Zsh。
+        let inspect = #"if [[ -d "$TMPDIR" && "$TMPDIR" == "$HOME"/startup-temporary/shell-* ]]; then "#
+            + #"nc2_left=("$TMPDIR"/*(ND)); printf 'INIT_LEFT_%s_%s\n' "${#nc2_left[@]}" CHECKED; fi"#
+        send(inspect + "\r", to: session)
+        try await eventually { self.output(session).contains("_CHECKED") }
+        XCTAssertTrue(output(session).contains("INIT_LEFT_0_CHECKED"), "当前 Zsh 的启动脚本或临时目录未能清理")
     }
 
     @MainActor
     func testSlowStartupReceivesNoInjectedTerminalInput() async throws {
-        let fixture = try fixture(), session = session(fixture, username: "slow-test")
+        let fixture = try loopbackFixture(), session = session(fixture, username: "slow-test")
         session.start()
         defer { session.disconnect() }
         try await eventually { session.state == .connected && self.output(session).contains("STARTUP_WAIT") }
@@ -125,7 +114,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testPasswordLoginAndSimultaneousIndependentSessions() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let passwordSession = session(fixture, password: true)
         let keySession = session(fixture)
         defer { passwordSession.disconnect(); keySession.disconnect() }
@@ -137,7 +126,7 @@ final class SSHIntegrationTests: XCTestCase {
         XCTAssertTrue(passwordSession.files.following)
         keySession.start()
         try await eventually { keySession.state == .connected }
-        XCTAssertNotEqual(passwordSession.process?.shellPid, keySession.process?.shellPid)
+        XCTAssertNotEqual(passwordSession.runtime.process?.shellPid, keySession.runtime.process?.shellPid)
         send("printf 'PASSWORD_%s\\n' OK\r", to: passwordSession)
         try await eventually { self.output(passwordSession).contains("PASSWORD_OK") }
         XCTAssertFalse(output(passwordSession).contains(fixture.password))
@@ -149,7 +138,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testSFTPPasswordReuseUnicodeFolderRoundTripConflictAndCancellation() async throws {
-        let fixture = try fixture(), session = session(fixture, password: true)
+        let fixture = try loopbackFixture(), session = session(fixture, password: true)
         session.start()
         defer { session.disconnect() }
         try await eventually { self.output(session).lowercased().contains("password:") }
@@ -189,7 +178,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testFilePanelUsesLatestDirectoryDuringTransferAndKeepsInterruptedUploadLocation() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start()
         defer { session.disconnect() }
         try await eventually { session.state == .connected && session.files.locationValidated }
@@ -239,7 +228,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testDroppedFilesAndFoldersUseExistingUploadAndConflictProtection() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start()
         defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
@@ -269,7 +258,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testDroppedFileConflictOffersChoicesOnUnfocusedWorkspaceWindow() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         _ = NSApplication.shared
         session.start()
         defer { session.disconnect() }
@@ -404,7 +393,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testDropLoadingRejectsChangedDirectoryAndCannotSurviveReconnect() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start()
         defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
@@ -434,7 +423,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testFilePromisesDownloadFilesAndFoldersToFinderChosenNames() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start()
         defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
@@ -476,7 +465,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testFilePromiseRejectsChangedDirectoryBusySessionAndReconnect() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start()
         defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
@@ -508,8 +497,9 @@ final class SSHIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    func testFilePromiseCancellationAndDisconnectionCompleteAndCleanPartialFiles() async throws {
-        let fixture = try fixture(), session = session(fixture)
+    func testFilePromiseCancellationAndDisconnectionKeepOnlyVerifiedRecoveryFiles() async throws {
+        let fixture = try loopbackFixture(), environment = makeTestEnvironment()
+        let session = session(fixture, environment: environment)
         session.start()
         defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
@@ -521,20 +511,22 @@ final class SSHIntegrationTests: XCTestCase {
         let file = try XCTUnwrap(session.files.files.first { $0.name == source.lastPathComponent })
         for disconnect in [false, true] {
             let promise = try XCTUnwrap(session.files.promiseProvider(for: file))
-            let target = base.appendingPathComponent("partial-\(UUID()).bin")
+            let destination = base.appendingPathComponent("finder-\(UUID())")
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+            let target = destination.appendingPathComponent("partial-\(UUID()).bin")
             let download = Task { try await self.fulfill(promise, to: target) }
             try await eventually { session.files.transferredBytes > 0 && session.files.isTransferring }
             if disconnect { session.disconnect() } else { session.files.cancelTransfer() }
             do { try await download.value; XCTFail("取消或断线不能完成文件承诺") } catch {}
             XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
-            XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: base.path).contains { $0.hasPrefix(".nc2shell-download-") })
+            try assertDownloadStaging(in: destination, manager: environment.recovery, expected: 1)
             if !disconnect { try await eventually { session.files.canTransfer } }
         }
     }
 
     @MainActor
     func testDownloadSelectionIntoDirectoryPreservesNamesAndContents() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let base = URL(fileURLWithPath: fixture.directory), prefix = "actions-\(UUID())"
@@ -563,7 +555,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testDownloadSelectionRejectsInvalidItemsAndChangedPickerContext() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let base = URL(fileURLWithPath: fixture.directory)
@@ -601,7 +593,8 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testDownloadSelectionConflictAndCancellationStopRemainingItems() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), environment = makeTestEnvironment()
+        let session = session(fixture, environment: environment)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let base = URL(fileURLWithPath: fixture.directory), prefix = "stop-actions-\(UUID())"
@@ -618,7 +611,7 @@ final class SSHIntegrationTests: XCTestCase {
             if !cancel { try existing.write(to: destination.appendingPathComponent(names[1])) }
             session.files.download(selected, into: destination, expectedPath: session.files.path, connectionID: session.files.connectionID, revision: session.files.locationRevision)
             if cancel {
-                try await eventually { session.files.message?.contains("2/3") == true && session.files.transferredBytes > 0 }
+                try await eventually { session.files.message?.contains("2/3") == true && session.files.transferredBytes > UInt64(small.count) }
                 session.files.cancelTransfer()
             }
             try await eventually { session.files.canTransfer }
@@ -627,17 +620,17 @@ final class SSHIntegrationTests: XCTestCase {
             if cancel { XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent(names[1]).path)) }
             else { XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(names[1])), existing) }
             XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent(names[2]).path))
-            XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: destination.path).contains { $0.hasPrefix(".nc2shell-download-") })
+            try assertDownloadStaging(in: destination, manager: environment.recovery, expected: cancel ? 1 : 0)
         }
     }
 
     @MainActor
     func testBatchPromisesQueueMixedItemsAndKeepSourceDuringFollow() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture()
         let base = URL(fileURLWithPath: fixture.directory), prefix = "batch-\(UUID())"
         let settings = TransferSettingsController(store: .init(fileURL: base.appendingPathComponent(prefix + "-settings.json")))
-        XCTAssertTrue(settings.save(.init(maxConcurrentTransfers: 1, downloadLimitKiB: 128)))
-        session.files.configureTransferSettings(settings)
+        settings.applyPreferences(.init(maxConcurrentTransfers: 1, downloadLimitKiB: 128))
+        let session = session(fixture, environment: makeTestEnvironment(transferSettings: settings))
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let large = Data(repeating: 13, count: 1_048_576), text = Data("中文 批量下载 #".utf8)
@@ -660,7 +653,7 @@ final class SSHIntegrationTests: XCTestCase {
         XCTAssertEqual(session.files.transferItems.first { $0.target == separateTarget.path }?.state, .queued, "独立批次可以排队，但不能抢占当前传输")
         XCTAssertFalse(FileManager.default.fileExists(atPath: separateTarget.path))
         session.files.follow(fixture.directory + "/My Files")
-        XCTAssertTrue(settings.save(.init(maxConcurrentTransfers: 1)))
+        settings.applyPreferences(.init(maxConcurrentTransfers: 1))
         session.files.resumeTransfer(activeID)
         let result = await task.value
         XCTAssertEqual(result.finished, [0, 1, 2]); XCTAssertTrue(result.errors.isEmpty)
@@ -675,7 +668,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testBatchPromisesAcceptSerialRequestsWithoutWaitingForAllItems() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let base = URL(fileURLWithPath: fixture.directory), prefix = "serial-\(UUID())"
@@ -704,7 +697,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testBatchConflictStopsQueuedAndLateRequestsButKeepsCompletedFiles() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let base = URL(fileURLWithPath: fixture.directory), prefix = "conflict-batch-\(UUID())"
@@ -726,7 +719,8 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testBatchCancelAndDisconnectStopPendingAndLatePromises() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), environment = makeTestEnvironment()
+        let session = session(fixture, environment: environment)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let base = URL(fileURLWithPath: fixture.directory), prefix = "cancel-batch-\(UUID())"
@@ -737,7 +731,9 @@ final class SSHIntegrationTests: XCTestCase {
         session.files.refresh(); try await eventually { session.files.canTransfer }
         for disconnect in [false, true] {
             let promises = try batchPromises(names, model: session.files)
-            let targets = names.map { base.appendingPathComponent("received-\(disconnect)-" + $0) }
+            let destination = base.appendingPathComponent("batch-finder-\(UUID())")
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+            let targets = names.map { destination.appendingPathComponent("received-\(disconnect)-" + $0) }
             try await fulfill(promises[0], to: targets[0])
             let task = Task { await self.fulfillTogether(Array(promises[1...2]), to: Array(targets[1...2])) }
             try await eventually { session.files.isTransferring && session.files.transferredBytes > 0 }
@@ -746,13 +742,35 @@ final class SSHIntegrationTests: XCTestCase {
             XCTAssertEqual(result.finished.count, 2); XCTAssertEqual(result.errors.count, 2)
             XCTAssertEqual(try Data(contentsOf: targets[0]), Data(repeating: 19, count: 8))
             for target in targets[1...2] { XCTAssertFalse(FileManager.default.fileExists(atPath: target.path)) }
-            XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: base.path).contains { $0.hasPrefix(".nc2shell-download-") })
+            try assertDownloadStaging(in: destination, manager: environment.recovery, expected: 1)
             if disconnect {
                 try await eventually { !session.isRunning }; session.start()
             }
             try await eventually { session.files.canTransfer }
             do { try await fulfill(promises[3], to: targets[3]); XCTFail("取消或重连后不得启动旧批次") } catch {}
             XCTAssertFalse(FileManager.default.fileExists(atPath: targets[3].path))
+        }
+    }
+
+    @MainActor
+    private func assertDownloadStaging(in directory: URL, manager: TransferRecoveryManager, expected: Int) throws {
+        let staged = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter { $0.hasPrefix(".nc2shell-download-") }
+        var records: [TransferCheckpoint.Record] = []
+        for task in manager.pendingRecords where task.direction == .download {
+            let checkpoint = try manager.store.checkpoint(for: task)
+            for record in checkpoint.records where record.offset > 0 && record.result == nil {
+                if (record.temporary as NSString).deletingLastPathComponent == directory.path { records.append(record) }
+            }
+        }
+        XCTAssertEqual(staged.count, expected)
+        XCTAssertEqual(Set(staged), Set(records.map { ($0.temporary as NSString).lastPathComponent }))
+        for record in records {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: record.target))
+            XCTAssertNotNil(record.prefixDigest)
+            XCTAssertNotNil(record.localTemporaryIdentity)
+            let prefix = try Data(contentsOf: URL(fileURLWithPath: record.temporary)).prefix(Int(record.offset))
+            XCTAssertEqual(prefix, try Data(contentsOf: URL(fileURLWithPath: record.source)).prefix(Int(record.offset)))
         }
     }
 
@@ -795,7 +813,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testMidTransferCancellationLeavesNoFinalTargetAndRejectsLinks() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start()
         defer { session.disconnect() }
         try await eventually { session.state == .connected }
@@ -833,7 +851,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testDirectoryFollowingTracksActualShellAndManualBrowsePausesIt() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start()
         defer { session.disconnect() }
         try await eventually { session.state == .connected && session.files.locationValidated }
@@ -871,7 +889,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteManagementCreatesAndRenamesWithoutOverwriting() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let client = try SFTPClient(profile: session.profile, controlPath: XCTUnwrap(session.controlPath))
@@ -899,7 +917,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteManagementRejectsInvalidNamesChangedTypesAndCancelledRequests() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let client = try SFTPClient(profile: session.profile, controlPath: XCTUnwrap(session.controlPath))
@@ -927,7 +945,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteManagementDeletesTreeWithoutFollowingLinks() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let client = try SFTPClient(profile: session.profile, controlPath: XCTUnwrap(session.controlPath))
@@ -951,7 +969,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteManagementModelKeepsTargetAndRefreshesAfterFollowing() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer && session.files.reportedPath != nil }
         let model = session.files, directory = model.path, connection = model.connectionID
@@ -979,7 +997,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteManagementModelRejectsStaleSelectionConnectionAndBusyState() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let model = session.files, directory = model.path, connection = model.connectionID
@@ -1013,7 +1031,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteManagementBatchDeleteStopsOnPermissionFailure() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let model = session.files
@@ -1035,7 +1053,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteManagementRejectsConfirmationAfterDirectoryRoundTripAndRefresh() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let model = session.files
@@ -1065,7 +1083,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteManagementInterruptedReplyReportsPossibleChanges() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let model = session.files
@@ -1090,7 +1108,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteManagementCancellingDeleteKeepsUnprocessedFiles() async throws {
-        let fixture = try fixture(), session = session(fixture)
+        let fixture = try loopbackFixture(), session = session(fixture)
         session.start(); defer { session.disconnect() }
         try await eventually { session.files.canTransfer }
         let model = session.files
@@ -1110,7 +1128,7 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     func testChangedHostKeyRefusesLogin() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let session = session(fixture, wrongHostKey: true)
         session.start()
         try await eventually { !session.isRunning }
@@ -1126,13 +1144,4 @@ final class SSHIntegrationTests: XCTestCase {
 
     @MainActor
     private func send(_ text: String, to session: TerminalSession) { session.terminal.send(txt: text) }
-
-    @MainActor
-    private func eventually(line: UInt = #line, _ predicate: () -> Bool) async throws {
-        for _ in 0..<150 {
-            if predicate() { return }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        throw NSError(domain: "Nc2Shell.Integration", code: 1, userInfo: [NSLocalizedDescriptionKey: "等待 SSH 交互结果超时，调用行 \(line)"])
-    }
 }

@@ -13,7 +13,7 @@ final class WorkspaceInteractionTests: XCTestCase {
         let second = model.connect(profile)
         let different = model.connect(another)
 
-        XCTAssertEqual(model.workspaces(for: profile).count, 2)
+        XCTAssertEqual(model.workspace.workspaces(for: profile).count, 2)
         model.selectExistingWorkspace(for: profile)
         XCTAssertTrue(model.selectedSession === second)
         model.selectExistingWorkspace(for: profile)
@@ -42,7 +42,7 @@ final class WorkspaceInteractionTests: XCTestCase {
         XCTAssertFalse(model.sidebarVisible)
         XCTAssertFalse(model.filesVisible)
         model.filesVisible = true
-        model.focusNextPane()
+        model.workspace.focusNextPane()
         XCTAssertTrue(model.filesVisible)
 
         let reloaded = isolatedModel(defaults: defaults)
@@ -107,7 +107,7 @@ final class WorkspaceInteractionTests: XCTestCase {
         let now = started.addingTimeInterval(1)
         let items = (0..<3).map { index in
             TransferQueueItem(connectionID: UUID(), name: "示例 \(index)", direction: .upload,
-                              source: "/local", target: "/remote", isFilePromise: false)
+                              source: "/local", target: "/remote", recoveryID: UUID())
         }
         for item in items.prefix(2) {
             item.state = .running
@@ -120,10 +120,11 @@ final class WorkspaceInteractionTests: XCTestCase {
         items[0].state = .failed
         items[1].state = .failed
         items[2].state = .completed
-        let recoveryID = UUID()
-        items[0].recoveryID = recoveryID
-        XCTAssertEqual(WorkspaceTransferStatus(items: items, pendingRecoveryIDs: [recoveryID]).label, "2 项待处理")
+        XCTAssertEqual(WorkspaceTransferStatus(items: items, pendingRecoveryIDs: [items[0].recoveryID, items[1].recoveryID]).label, "2 项待处理")
+        XCTAssertEqual(WorkspaceTransferStatus(items: items, pendingRecoveryIDs: [items[1].recoveryID]).label, "1 项待处理")
         XCTAssertNil(WorkspaceTransferStatus(items: [items[2]], pendingRecoveryIDs: []).label)
+        XCTAssertNil(WorkspaceTransferStatus(items: [items[0]], pendingRecoveryIDs: []).label,
+                     "已移除或已续传成功的恢复记录不应通过旧历史再次成为待办")
     }
 
     @MainActor
@@ -156,12 +157,8 @@ final class WorkspaceInteractionTests: XCTestCase {
     private func isolatedModel(defaults: UserDefaults? = nil) -> AppModel {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        return AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+        return makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                         settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                        workspaceDefaults: defaults, sessionFactory: { profile in
-            TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in
-                throw ProfileError("隔离测试不启动网络")
-            }
-        })
+                        workspaceDefaults: defaults)
     }
 }

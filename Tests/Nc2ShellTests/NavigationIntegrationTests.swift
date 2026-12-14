@@ -7,18 +7,14 @@ import Nc2ShellCore
 final class NavigationIntegrationTests: XCTestCase {
     @MainActor
     private func connected() async throws -> (TerminalSession, RemoteFilesModel, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        let fixture = try loopbackFixture()
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("navigation-\(UUID())")
         for name in ["a", "b", "c", "d"] { try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true) }
-        let profile = ConnectionProfile(name: "导航验收", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, control in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: control))
-        }
+        let profile = fixture.profile("导航验收")
+        let session = TerminalSession(profile: profile, environment: makeTestEnvironment(), argumentBuilder: fixture.arguments)
         session.start()
         try await eventually { session.state == .connected }
-        let model = RemoteFilesModel()
+        let model = RemoteFilesModel(environment: makeTestEnvironment())
         model.connect(profile: profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.appendingPathComponent("a").path)
         try await eventually { model.canTransfer }
         return (session, model, root)
@@ -257,14 +253,5 @@ final class NavigationIntegrationTests: XCTestCase {
         let revision = model.locationRevision
         model.follow(alias.path)
         XCTAssertEqual(model.locationRevision, revision, "初始目录也应保留已验证的逻辑路径")
-    }
-
-    @MainActor
-    private func eventually(_ predicate: () -> Bool) async throws {
-        for _ in 0..<150 {
-            if predicate() { return }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        throw ProfileError("等待导航结果超时")
     }
 }

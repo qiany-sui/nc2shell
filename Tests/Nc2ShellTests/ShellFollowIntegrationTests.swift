@@ -4,40 +4,28 @@ import Nc2ShellCore
 @testable import Nc2Shell
 
 final class ShellFollowIntegrationTests: XCTestCase {
-    func fixture() throws -> SSHIntegrationTests.Fixture {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        return try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-    }
-
     @MainActor
-    func session(_ fixture: SSHIntegrationTests.Fixture, username: String) -> TerminalSession {
+    func session(_ fixture: LoopbackFixture, username: String) -> TerminalSession {
         let profile = ConnectionProfile(name: "目录跟随隔离验收", host: "127.0.0.1", port: fixture.port,
                                         username: username, identityFile: fixture.key)
-        return TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, socket in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: socket))
-        }
+        return TerminalSession(profile: profile, environment: makeTestEnvironment(), argumentBuilder: fixture.arguments)
     }
 
     @MainActor
     func send(_ command: String, to session: TerminalSession) {
-        session.send(source: session.terminal, data: ArraySlice(command.utf8))
+        session.adapter.send(source: session.terminal, data: ArraySlice(command.utf8))
     }
 
     @MainActor
-    private func eventually(_ description: String, session: TerminalSession, _ predicate: () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(12)
-        while Date() < deadline {
-            if predicate() { return }
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        XCTFail(description + ": " + String(decoding: session.terminal.getTerminal().getBufferAsData(), as: UTF8.self))
-        throw NSError(domain: "ShellFollowTests", code: 1)
+    private func eventually(_ description: String, session: TerminalSession, file: StaticString = #filePath,
+                            line: UInt = #line, _ predicate: () -> Bool) async throws {
+        try await eventually(timeout: 12, message: "等待\(description)超时，状态 \(session.state)，跟随暂缓 \(session.files.followSuspension ?? "无")",
+                             file: file, line: line, predicate)
     }
 
     @MainActor
     func testRepeatedObservationDoesNotRestartSlowDirectoryListing() async throws {
-        let fixture = try fixture(), root = URL(fileURLWithPath: try self.fixture().directory)
+        let fixture = try loopbackFixture(), root = URL(fileURLWithPath: fixture.directory)
         let slow = root.appendingPathComponent("nc2-follow-slow-list")
         try FileManager.default.createDirectory(at: slow, withIntermediateDirectories: false)
         try Data([1]).write(to: slow.appendingPathComponent("ready.txt"))
@@ -45,7 +33,7 @@ final class ShellFollowIntegrationTests: XCTestCase {
         let session = session(fixture, username: "key-test")
         defer { session.disconnect() }; session.start()
         try await eventually("连接", session: session) { session.state == .connected }
-        let files = RemoteFilesModel()
+        let files = RemoteFilesModel(environment: makeTestEnvironment())
         files.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.path)
         defer { files.disconnect() }
         try await eventually("初始目录", session: session) { files.locationValidated && !files.isLoading }
@@ -69,7 +57,7 @@ final class ShellFollowIntegrationTests: XCTestCase {
     @MainActor
     func testTmuxInstalledOnlyInInteractiveShellPathCanBeFollowed() async throws {
         guard let tmux = ProcessInfo.processInfo.environment["NC2SHELL_TEST_TMUX"] else { throw XCTSkip("需要隔离tmux") }
-        let fixture = try fixture(), root = URL(fileURLWithPath: try self.fixture().directory)
+        let fixture = try loopbackFixture(), root = URL(fileURLWithPath: fixture.directory)
         let target = root.appendingPathComponent("login-only-tmux")
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: target) }
@@ -77,7 +65,7 @@ final class ShellFollowIntegrationTests: XCTestCase {
             let session = session(fixture, username: shell + "-login-path-test")
             defer { try? tmuxCommand(tmux, root: root, ["kill-server"]); session.disconnect() }
             session.start()
-            try await eventually("交互配置加载", session: session) { session.state == .connected && session.shellContext != nil && session.files.locationValidated }
+            try await eventually("交互配置加载", session: session) { session.state == .connected && session.follower.shellContext != nil && session.files.locationValidated }
             send("tmux -f /dev/null new-session -s nc2-login-path\r", to: session)
             try await eventually("进入tmux", session: session) { session.terminal.getTerminal().isCurrentBufferAlternate }
             send("cd " + ShellIntegration.quote(target.path) + "\r", to: session)
@@ -88,7 +76,7 @@ final class ShellFollowIntegrationTests: XCTestCase {
     @MainActor
     func testFishPTYAutomaticallyFollowsDirectoryAndReconnectsWithoutChangingConfig() async throws {
         guard ProcessInfo.processInfo.environment["NC2SHELL_TEST_FISH"] != nil else { throw XCTSkip("需要隔离 Fish") }
-        let fixture = try fixture(), root = URL(fileURLWithPath: try self.fixture().directory)
+        let fixture = try loopbackFixture(), root = URL(fileURLWithPath: fixture.directory)
         let config = root.appendingPathComponent(".config/fish/config.fish")
         let original = try Data(contentsOf: config)
         let target = root.appendingPathComponent("Fish 中文 # % '路径")
@@ -141,11 +129,11 @@ final class ShellFollowIntegrationTests: XCTestCase {
 
     @MainActor
     func testProbeUsesActualForegroundGroupAndRefusesDifferentIdentity() async throws {
-        let fixture = try fixture(), session = session(try self.fixture(), username: "key-test")
+        let fixture = try loopbackFixture(), session = session(fixture, username: "key-test")
         defer { session.disconnect() }
         session.start()
-        try await eventually("原Shell上下文", session: session) { session.state == .connected && session.shellContext != nil && session.files.locationValidated }
-        let context = try XCTUnwrap(session.shellContext), socket = try XCTUnwrap(session.controlPath)
+        try await eventually("原Shell上下文", session: session) { session.state == .connected && session.follower.shellContext != nil && session.files.locationValidated }
+        let context = try XCTUnwrap(session.follower.shellContext), socket = try XCTUnwrap(session.controlPath)
         let first = try await observe(profile: session.profile, socket: socket, context: context)
         XCTAssertEqual(first, [.original])
         let different = try XCTUnwrap(ShellContext.parse(report: "file://context-nc2-test.invalid/\(context.pid)/\(context.uid + 1)\(context.tty)", token: "nc2-test.invalid"))
@@ -164,7 +152,7 @@ final class ShellFollowIntegrationTests: XCTestCase {
 
     @MainActor
     func testObservationTimeoutKeepsTerminalUsableAndRetryIgnoresOldConnection() async throws {
-        let fixture = try fixture(), root = URL(fileURLWithPath: try self.fixture().directory)
+        let fixture = try loopbackFixture(), root = URL(fileURLWithPath: fixture.directory)
         let marker = root.appendingPathComponent(".nc2-follow-probe-delay")
         try Data().write(to: marker)
         defer { try? FileManager.default.removeItem(at: marker) }
@@ -178,25 +166,25 @@ final class ShellFollowIntegrationTests: XCTestCase {
         try FileManager.default.removeItem(at: marker)
         session.files.setFollowing(false); session.files.setFollowing(true)
         try await eventually("观察可重试", session: session) { session.files.followSuspension == nil && session.files.locationValidated }
-        let previousTerminal = session.terminal, previousToken = session.directoryToken
+        let previousTerminal = session.terminal, previousToken = session.follower.directoryToken
         session.disconnect()
         try await eventually("旧连接退出", session: session) { !session.isRunning }
         session.start()
         try await eventually("新连接重新观察", session: session) { session.state == .connected && session.files.followSuspension == nil && session.files.locationValidated }
-        XCTAssertNotEqual(session.directoryToken, previousToken)
-        previousTerminal.feed(text: "\u{1b}]7;file://\(session.directoryToken)/must-not-follow\u{7}")
+        XCTAssertNotEqual(session.follower.directoryToken, previousToken)
+        previousTerminal.feed(text: "\u{1b}]7;file://\(session.follower.directoryToken)/must-not-follow\u{7}")
         XCTAssertEqual(session.files.reportedPath, root.path)
         XCTAssertNotEqual(session.remoteDirectory?.path, "/must-not-follow")
     }
 
     @MainActor
     func testTemporarySuspensionDiscardsAnInFlightFollowNavigation() async throws {
-        let fixture = try fixture(), root = URL(fileURLWithPath: try self.fixture().directory)
+        let fixture = try loopbackFixture(), root = URL(fileURLWithPath: fixture.directory)
         let session = session(fixture, username: "key-test")
         defer { session.disconnect() }
         session.start()
         try await eventually("连接", session: session) { session.state == .connected }
-        let files = RemoteFilesModel()
+        let files = RemoteFilesModel(environment: makeTestEnvironment())
         files.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.path)
         defer { files.disconnect() }
         try await eventually("独立模型目录", session: session) { files.locationValidated && !files.isLoading }
@@ -210,7 +198,7 @@ final class ShellFollowIntegrationTests: XCTestCase {
     @MainActor
     func testProbeTracksEachTmuxClientAndReturnsToOriginalShell() async throws {
         guard let tmux = ProcessInfo.processInfo.environment["NC2SHELL_TEST_TMUX"] else { throw XCTSkip("需要隔离tmux") }
-        let fixture = try fixture(), root = URL(fileURLWithPath: try self.fixture().directory)
+        let fixture = try loopbackFixture(), root = URL(fileURLWithPath: fixture.directory)
         let left = session(fixture, username: "key-test"), right = session(fixture, username: "key-test")
         let paths = [root.appendingPathComponent("tmux中文 ' A"), root.appendingPathComponent("tmux B")]
         for path in paths { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false) }
@@ -226,19 +214,19 @@ final class ShellFollowIntegrationTests: XCTestCase {
         }
         for (index, session) in [left, right].enumerated() {
             session.start()
-            try await eventually("原始会话", session: session) { session.state == .connected && session.shellContext != nil && session.files.locationValidated }
+            try await eventually("原始会话", session: session) { session.state == .connected && session.follower.shellContext != nil && session.files.locationValidated }
             send(ShellIntegration.quote(tmux) + " -f /dev/null new-session -s nc2-\(index) -c " + ShellIntegration.quote(paths[index].path) + "\r", to: session)
             try await eventually("进入tmux", session: session) { session.terminal.getTerminal().isCurrentBufferAlternate }
             try await Task.sleep(nanoseconds: 200_000_000)
         }
         for (index, session) in [left, right].enumerated() {
-            let observed = try await observe(profile: session.profile, socket: XCTUnwrap(session.controlPath), context: XCTUnwrap(session.shellContext))
+            let observed = try await observe(profile: session.profile, socket: XCTUnwrap(session.controlPath), context: XCTUnwrap(session.follower.shellContext))
             XCTAssertEqual(observed, [.tmux(paths[index].path)], "不能采用最近活动客户端")
             try await eventually("文件面板跟随tmux", session: session) { session.files.locationValidated && session.files.path == paths[index].path }
         }
         send("cd " + ShellIntegration.quote(root.path) + "\r", to: left)
         try await Task.sleep(nanoseconds: 150_000_000)
-        let changed = try await observe(profile: left.profile, socket: XCTUnwrap(left.controlPath), context: XCTUnwrap(left.shellContext))
+        let changed = try await observe(profile: left.profile, socket: XCTUnwrap(left.controlPath), context: XCTUnwrap(left.follower.shellContext))
         XCTAssertEqual(changed, [.tmux(root.path)])
         try await eventually("tmux中cd跟随", session: left) { left.files.locationValidated && left.files.path == root.path }
         send("sleep 30\r", to: left)
@@ -259,7 +247,7 @@ final class ShellFollowIntegrationTests: XCTestCase {
         try await eventually("tmux选择另一窗格", session: left) { left.files.locationValidated && left.files.path == root.path }
         send("\u{2}d", to: left)
         try await eventually("离开tmux", session: left) { !left.terminal.getTerminal().isCurrentBufferAlternate }
-        let detached = try await observe(profile: left.profile, socket: XCTUnwrap(left.controlPath), context: XCTUnwrap(left.shellContext))
+        let detached = try await observe(profile: left.profile, socket: XCTUnwrap(left.controlPath), context: XCTUnwrap(left.follower.shellContext))
         XCTAssertEqual(detached, [.original])
         try await eventually("detach恢复原目录", session: left) { left.files.locationValidated && left.files.path == root.path }
         send(ShellIntegration.quote(tmux) + " -L nc2-custom -f /dev/null new-session -s nc2-other\r", to: left)

@@ -58,6 +58,17 @@ class FixtureSFTPServer(paramiko.SFTPServer):
 
     def _process(self, kind, request_number, message):
         self.response_delay = 0
+        if kind == paramiko.sftp.CMD_LSTAT:
+            probe = paramiko.Message(message.get_remainder())
+            name = Path(probe.get_text()).name
+            if name == "nc2-estimate-wrong-id":
+                request_number += 100000
+            elif name == "nc2-estimate-truncated":
+                reply = paramiko.Message()
+                reply.add_int(request_number)
+                reply.add_int(1)  # 声明有 size，省去对应的 8 字节。
+                self._send_packet(paramiko.sftp.CMD_ATTRS, reply)
+                return
         if kind in (5, 6):
             probe = paramiko.Message(message.get_remainder())
             handle = self.file_table.get(probe.get_binary())
@@ -125,6 +136,10 @@ class FixtureSFTP(paramiko.SFTPServerInterface):
                 result.append(attrs)
             if target.name == "nc2-search-invalid" and result:
                 result.append(result[0])
+            if target.name == "nc2-search-equivalent" and len(result) == 2:
+                # 模拟允许同时保存两种 Unicode 字节拼写的远端文件系统。
+                result[0].filename = "caf\u00e9"
+                result[1].filename = "cafe\u0301"
             return result
         except (OSError, ValueError) as error:
             return paramiko.SFTPServer.convert_errno(getattr(error, "errno", None) or 13)
@@ -371,6 +386,7 @@ class Server(paramiko.ServerInterface):
 def serve_connection(connection, host_key, client_key, password, directory):
     transport = paramiko.Transport(connection)
     master = slave = None
+    shell_temporary = None
     child = None
     try:
         transport.add_server_key(host_key)
@@ -388,13 +404,15 @@ def serve_connection(connection, host_key, client_key, password, directory):
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
+        # 强制断线可能发生在启动脚本删除自身之前。每个 PTY 只检查和回收自己的临时目录。
+        shell_temporary = tempfile.TemporaryDirectory(prefix="shell-", dir=directory / "startup-temporary")
         environment = {
             "HOME": str(directory), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "LANG": "en_US.UTF-8", "TERM": "xterm-256color", "HISTFILE": "/dev/null",
             "PS1": "nc2test$ ",
             "PROMPT_COMMAND": "printf '\\033]7;file://nc2shell-test%s\\007' \"$PWD\"",
             "SHELL": "/bin/zsh" if server.username in ["zsh-test", "zsh-login-path-test"] else "/bin/bash",
-            "TMPDIR": str(directory / "startup-temporary"),
+            "TMPDIR": shell_temporary.name,
             "NC2_TEST_SLOW": "1" if server.username == "slow-test" else "0",
             "TMUX_TMPDIR": str(directory),
         }
@@ -442,7 +460,8 @@ def serve_connection(connection, host_key, client_key, password, directory):
                 if not data:
                     break
                 os.write(master, data)
-            if child.poll() is not None:
+            # 子进程退出时 PTY 中仍可能有已写出的尾部；先排空就绪数据。
+            if child.poll() is not None and not select.select([master], [], [], 0)[0]:
                 break
         if transport.is_active() and not channel.closed:
             # PTY EOF 可能早于 waitpid 可见，必须等退出码再关闭通道。
@@ -465,6 +484,8 @@ def serve_connection(connection, host_key, client_key, password, directory):
         transport.close()
         for worker in server.exec_workers:
             worker.join(timeout=2)
+        if shell_temporary is not None:
+            shell_temporary.cleanup()
 
 
 def main():

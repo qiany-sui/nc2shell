@@ -11,6 +11,7 @@ final class TransferCleanupIntegrationTests: XCTestCase {
         let fresh = RecoverableTransfer(account: f.task.account, name: "未开始任务", direction: .upload, roots: f.task.roots)
         try store.save(fresh)
         let manager = TransferRecoveryManager(store: store)
+        await manager.waitForUpdates()
         let reservations = TransferPathReservations()
         let controller = TransferCleanupController(reservations: reservations)
         controller.connect(profile: f.session.profile, makeClient: { try f.client() })
@@ -36,16 +37,24 @@ final class TransferCleanupIntegrationTests: XCTestCase {
         // 这里验证从未开始的任务，实际半成品删除由同类其余测试覆盖。
         try store.save(f.task)
         let manager = TransferRecoveryManager(store: store)
+        await manager.waitForUpdates()
         let reservations = TransferPathReservations()
         let controller = TransferCleanupController(reservations: reservations)
         controller.connect(profile: f.session.profile, makeClient: { try f.client() })
         controller.prepare(f.task.id, manager: manager)
         for _ in 0..<200 { if controller.phase == .ready { break }; try await Task.sleep(nanoseconds: 20_000_000) }
         XCTAssertEqual(controller.phase, .ready)
+        var persistedBeforeDeletion = false
+        let observer = manager.$records.sink { records in
+            if records.first?.cleanupStartedAt != nil {
+                persistedBeforeDeletion = (try? store.load().first?.cleanupStartedAt) != nil
+            }
+        }
+        defer { observer.cancel() }
         controller.confirm()
-        XCTAssertNotNil(try store.load().first?.cleanupStartedAt)
         for _ in 0..<200 { if !controller.isWorking { break }; try await Task.sleep(nanoseconds: 20_000_000) }
         XCTAssertEqual(controller.phase, .done, controller.error ?? "")
+        XCTAssertTrue(persistedBeforeDeletion)
         XCTAssertTrue(try store.load().isEmpty); XCTAssertTrue(reservations.isIdle)
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.checkpointURL(for: f.task.id).path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.source.path))
@@ -63,12 +72,9 @@ final class TransferCleanupIntegrationTests: XCTestCase {
     }
 
     private func interrupted(upload: Bool = true, directory: Bool = false, merge: Bool = false, completedName: String = "完成.txt") async throws -> Fixture {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let server = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "清理测试", host: "127.0.0.1", port: server.port, username: "key-test", identityFile: server.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, controlPath in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(server.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: controlPath))
-        }
+        let server = try loopbackFixture()
+        let profile = server.profile("清理测试")
+        let session = TerminalSession(profile: profile, environment: makeTestEnvironment(), argumentBuilder: server.arguments)
         session.start()
         for _ in 0..<150 {
             if session.state == .connected { break }
@@ -144,7 +150,7 @@ final class TransferCleanupIntegrationTests: XCTestCase {
             if change == "source" { try Data([99]).write(to: f.source) }
             if change == "temporary" { try Data([99]).write(to: URL(fileURLWithPath: record.temporary)) }
             if change == "backup" { try Data([99]).write(to: URL(fileURLWithPath: record.backup)) }
-            if change == "installing" { var changed = record; changed.phase = "installing"; try f.checkpoint.save(changed, key: TransferCheckpoint.key(upload: true, source: record.source, requested: record.requested)) }
+            if change == "installing" { var changed = record; changed.phase = .installing; try f.checkpoint.save(changed, key: TransferCheckpoint.key(upload: true, source: record.source, requested: record.requested)) }
             let client = try f.client(); defer { client.cancel() }
             do { _ = try await client.inspectCleanup(task: f.task, checkpoint: f.checkpoint); XCTFail(change) }
             catch {}

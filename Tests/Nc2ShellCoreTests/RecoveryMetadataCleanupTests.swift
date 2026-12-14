@@ -32,7 +32,9 @@ final class RecoveryMetadataCleanupTests: XCTestCase {
                 defer { if fd >= 0 { _ = flock(fd, LOCK_UN); _ = Darwin.close(fd) } }
                 switch change {
                 case "content": try Data("changed".utf8).write(to: checkpoint)
-                case "task": try store.save(task)
+                case "task":
+                    // 模拟预览后另一进程重新提供任务描述，正常登记已禁止占用已有的检查点。
+                    try JSONEncoder().encode(task).write(to: checkpoint.deletingLastPathComponent().appendingPathComponent("task.json"))
                 case "checkpointLock", "metadataLock":
                     let lock = change == "checkpointLock" ? checkpoint.appendingPathExtension("lock") : checkpoint.deletingLastPathComponent().appendingPathComponent("metadata.lock")
                     fd = Darwin.open(lock.path, O_RDWR | O_CREAT, 0o600); XCTAssertGreaterThanOrEqual(fd, 0); XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
@@ -64,6 +66,7 @@ final class RecoveryMetadataCleanupTests: XCTestCase {
             let lock = checkpoint.fileURL.appendingPathExtension("lock")
             let outside = lock.deletingLastPathComponent().appendingPathComponent("other-lock")
             try Data().write(to: outside)
+            try FileManager.default.removeItem(at: lock)
             try FileManager.default.linkItem(at: outside, to: lock)
             XCTAssertThrowsError(try checkpoint.begin())
         }

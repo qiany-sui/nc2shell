@@ -10,11 +10,11 @@ final class ConnectionManagementTests: XCTestCase {
         let credentials = MemoryCredentials()
         let store = ConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
         let profile = ConnectionProfile(name: "Demo", host: "example.test", username: "demo", rememberPassword: true)
-        let model = AppModel(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             credentials: credentials, sessionFactory: { saved in
+        let model = makeTestApp(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
+                             credentials: credentials, sessionFactory: { saved, environment in
             XCTAssertEqual(try? store.load(), [saved])
             XCTAssertEqual(try? credentials.password(for: saved), "synthetic-password")
-            return TerminalSession(profile: saved, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in
+            return TerminalSession(profile: saved, environment: environment) { _, _ in
                 throw ProfileError("隔离测试不启动网络")
             }
         })
@@ -34,10 +34,10 @@ final class ConnectionManagementTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let credentials = MemoryCredentials()
         let store = ConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
-        let model = AppModel(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             credentials: credentials, sessionFactory: { profile in
+        let model = makeTestApp(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
+                             credentials: credentials, sessionFactory: { profile, environment in
             XCTFail("保存失败不得创建会话")
-            return TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in
+            return TerminalSession(profile: profile, environment: environment) { _, _ in
                 throw ProfileError("隔离测试不启动网络")
             }
         })
@@ -74,17 +74,30 @@ final class ConnectionManagementTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedCredentialUpdateDoesNotDeleteAnUnmodifiedPassword() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let credentials = MemoryCredentials()
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
+                             credentials: credentials)
+        let profile = ConnectionProfile(name: "fixture", host: "example.test", username: "user", rememberPassword: true)
+        model.save(profile, password: "original")
+        credentials.rejectReplacements = true
+        model.save(profile, password: "changed")
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertEqual(try credentials.password(for: profile), "original")
+        XCTAssertEqual(credentials.deletions, 0)
+    }
+
+    @MainActor
     func testRememberingReplacementPasswordUpdatesExistingSessionsOnlyAfterSave() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let credentials = MemoryCredentials()
         let store = ConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
-        let model = AppModel(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             credentials: credentials, sessionFactory: { profile in
-            TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in
-                throw ProfileError("隔离测试不启动网络")
-            }
-        })
+        let model = makeTestApp(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
+                             credentials: credentials)
         var profile = ConnectionProfile(name: "Password switch", host: "example.test", username: "test")
         let other = ConnectionProfile(name: "Other", host: "example.test", username: "test")
         model.save(profile, password: "old-fixture")
@@ -102,17 +115,17 @@ final class ConnectionManagementTests: XCTestCase {
         model.errorMessage = nil
         model.save(profile, password: "new-fixture")
         XCTAssertNil(model.errorMessage)
-        XCTAssertEqual(first.temporaryPassword, "new-fixture")
-        XCTAssertEqual(second.temporaryPassword, "new-fixture")
+        XCTAssertTrue(first.runtime.authentication === second.runtime.authentication)
+        guard case .keychain = first.runtime.authentication.source else { return XCTFail("已有窗格必须在实际提示时读取钥匙串") }
         XCTAssertEqual(unrelated.temporaryPassword, "other-fixture")
         XCTAssertFalse(model.hasTemporaryPassword(for: profile))
         XCTAssertEqual(try credentials.password(for: profile), "new-fixture")
         let remembered = model.connect(profile)
         XCTAssertNil(remembered.temporaryPassword)
         model.save(profile, password: "latest-fixture")
-        XCTAssertEqual(first.temporaryPassword, "latest-fixture")
-        XCTAssertEqual(second.temporaryPassword, "latest-fixture")
-        XCTAssertNil(remembered.temporaryPassword, "原本使用钥匙串的标签继续按实际提示读取凭据")
+        XCTAssertTrue(first.runtime.authentication === second.runtime.authentication)
+        guard case .keychain = first.runtime.authentication.source else { return XCTFail("已有窗格必须在实际提示时读取钥匙串") }
+        XCTAssertTrue(remembered.runtime.authentication === first.runtime.authentication)
     }
 
     @MainActor
@@ -120,8 +133,7 @@ final class ConnectionManagementTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = ConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
-        let model = AppModel(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             sessionFactory: { profile in TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in throw ProfileError("隔离测试不启动网络") } })
+        let model = makeTestApp(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
         let profile = ConnectionProfile(name: "同名连接", host: "same.test")
         let other = ConnectionProfile(name: "同名连接", host: "same.test")
         model.save(profile); model.save(other)
@@ -143,9 +155,8 @@ final class ConnectionManagementTests: XCTestCase {
     func testDefaultAuthForChangedAccountDoesNotClearOldSessionCredentials() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             sessionFactory: { profile in TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in throw ProfileError("隔离测试不启动网络") } })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
         var profile = ConnectionProfile(name: "Test", host: "old.example.test", username: "nc")
         model.save(profile, password: "old-account-fixture")
         let oldSession = model.connect(profile)
@@ -161,8 +172,7 @@ final class ConnectionManagementTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = ConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
-        let model = AppModel(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             sessionFactory: { profile in TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in throw ProfileError("隔离测试不启动网络") } })
+        let model = makeTestApp(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
         let profile = ConnectionProfile(name: "Test", host: "server", username: "nc")
         model.save(profile, password: "temporary-fixture")
         XCTAssertTrue(model.hasTemporaryPassword(for: profile))
@@ -192,8 +202,7 @@ final class ConnectionManagementTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let credentials = MemoryCredentials()
         let store = ConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
-        let model = AppModel(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), credentials: credentials,
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
+        let model = makeTestApp(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), credentials: credentials)
         let profile = ConnectionProfile(name: "Test", host: "server", username: "nc", identityFile: "/tmp/key", rememberPassword: true)
         let other = ConnectionProfile(name: "Other", host: "other", username: "nc", rememberPassword: true)
         model.save(profile, password: "stored-fixture")
@@ -211,9 +220,8 @@ final class ConnectionManagementTests: XCTestCase {
     func testEnteredPasswordRequiresUsernameAndRejectsInvalidSecretsWithoutSaving() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
         var profile = ConnectionProfile(name: "Test", host: "host")
         model.editor = profile
         model.save(profile, password: "temporary-fixture")
@@ -235,8 +243,7 @@ final class ConnectionManagementTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let credentials = MemoryCredentials()
         let store = ConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
-        let model = AppModel(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), credentials: credentials,
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
+        let model = makeTestApp(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), credentials: credentials)
         var profile = ConnectionProfile(name: "开发 数据库", host: "db.example.test", username: "Alice", rememberPassword: true)
         model.save(profile, password: "isolated-fixture")
         XCTAssertNil(model.errorMessage)
@@ -271,8 +278,7 @@ final class ConnectionManagementTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let credentials = MemoryCredentials()
         credentials.rejectWrites = true
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), credentials: credentials,
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), credentials: credentials)
         let profile = ConnectionProfile(name: "Test", host: "host", username: "nc", rememberPassword: true)
         model.editor = profile
         model.save(profile, password: "fixture")
@@ -286,8 +292,7 @@ final class ConnectionManagementTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let credentials = MemoryCredentials()
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), credentials: credentials,
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), credentials: credentials)
         var profile = ConnectionProfile(name: "Original", host: "host", username: "nc", rememberPassword: true)
         model.save(profile, password: "fixture-password")
         profile.name = "Renamed"
@@ -308,7 +313,97 @@ final class ConnectionManagementTests: XCTestCase {
         XCTAssertNil(try credentials.password(for: profile))
     }
 
+    @MainActor
+    func testChangingAccountRollsBackOnlyCompletedKeychainSteps() throws {
+        for failure in [MemoryCredentials.Step.readNew, .writeNew, .readPrevious, .removePrevious, .saveFile, .restorePrevious] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let store = ConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
+            let credentials = MemoryCredentials()
+            let model = makeTestApp(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("terminal.json")), credentials: credentials)
+            let previous = ConnectionProfile(name: "previous", host: "fixture.test", username: "first", rememberPassword: true)
+            var next = previous
+            next.username = "second"
+            model.save(previous, password: "previous-fixture")
+            try credentials.setPassword("existing-fixture", for: next)
+            let original = try Data(contentsOf: store.fileURL)
+            var steps: [MemoryCredentials.Step] = []
+            credentials.beforeAccess = { profile, write, deleting in
+                let step: MemoryCredentials.Step
+                if profile.username == next.username { step = !write ? .readNew : steps.contains(.writeNew) ? .restoreNew : .writeNew }
+                else { step = !write ? .readPrevious : deleting ? .removePrevious : .restorePrevious }
+                steps.append(step)
+                if step == failure { throw ProfileError("测试凭据步骤失败") }
+                if step == .removePrevious && (failure == .saveFile || failure == .restorePrevious) {
+                    try Data("changed".utf8).write(to: store.fileURL)
+                }
+            }
+            XCTAssertThrowsError(try model.saveConnection(next, password: "next-fixture", clearTemporaryPassword: false, connectAfterSaving: true)) { error in
+                if failure == .restorePrevious { XCTAssertTrue(error.localizedDescription.contains("恢复失败")) }
+            }
+            credentials.beforeAccess = nil
+            XCTAssertEqual(model.profiles, [previous])
+            XCTAssertTrue(model.sessions.isEmpty)
+            XCTAssertEqual(try credentials.password(for: next), "existing-fixture")
+            XCTAssertEqual(try credentials.password(for: previous), failure == .restorePrevious ? nil : "previous-fixture")
+            if failure == .readNew || failure == .writeNew { XCTAssertFalse(steps.contains(.restoreNew)) }
+            if failure == .saveFile || failure == .restorePrevious {
+                XCTAssertEqual(Array(steps.suffix(2)), [.restorePrevious, .restoreNew])
+            } else {
+                XCTAssertEqual(try Data(contentsOf: store.fileURL), original)
+                XCTAssertFalse(steps.contains(.restorePrevious))
+            }
+        }
+    }
+
+    @MainActor
+    func testStaleProfileCannotRemoveAnotherAccountOrOverwriteExternalEdit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
+        let credentials = MemoryCredentials()
+        let model = makeTestApp(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("terminal.json")), credentials: credentials)
+        let old = ConnectionProfile(name: "old", host: "first.test", username: "fixture", rememberPassword: true)
+        var current = old
+        current.host = "second.test"
+        model.save(old, password: "first-fixture")
+        model.save(current, password: "second-fixture")
+        model.deleteConfirmed(old)
+        XCTAssertEqual(try store.load(), [current])
+        XCTAssertEqual(try credentials.password(for: current), "second-fixture")
+
+        var external = current
+        external.name = "external"
+        try store.save([external])
+        XCTAssertThrowsError(try model.saveConnection(current, password: "changed", clearTemporaryPassword: false, connectAfterSaving: false))
+        model.deleteConfirmed(current)
+        XCTAssertEqual(try store.load(), [external])
+        XCTAssertEqual(try credentials.password(for: current), "second-fixture")
+    }
+
+    @MainActor
+    func testExternalEditDuringKeychainWriteRollsBackCredentialOnly() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let credentials = MemoryCredentials()
+        let store = ConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
+        let model = makeTestApp(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("terminal.json")), credentials: credentials)
+        let profile = ConnectionProfile(name: "initial", host: "fixture.test", username: "fixture", rememberPassword: true)
+        model.save(profile, password: "original")
+        var external = profile
+        external.name = "external"
+        credentials.afterWritingPassword = {
+            credentials.afterWritingPassword = nil
+            try store.save([external])
+        }
+        XCTAssertThrowsError(try model.saveConnection(profile, password: "modified", clearTemporaryPassword: false, connectAfterSaving: true))
+        XCTAssertEqual(try store.load(), [external])
+        XCTAssertEqual(try credentials.password(for: profile), "original")
+        XCTAssertTrue(model.sessions.isEmpty)
+    }
+
     func testAskpassRecognizesOnlyClientAccountPasswordPrompt() {
+        XCTAssertFalse(SSHAskpass.isAccountPasswordPrompt("e\u{301}@host's password: ", username: "\u{e9}"))
         XCTAssertTrue(SSHAskpass.isAccountPasswordPrompt("nc@server's password: ", username: "nc"))
         for prompt in ["Password:", "Verification code: ", "other@server's password: ", "Enter passphrase for key 'nc@server': ", "Enter nc@server's old password: ", "nc@server's password: \n"] {
             XCTAssertFalse(SSHAskpass.isAccountPasswordPrompt(prompt, username: "nc"))
@@ -318,12 +413,21 @@ final class ConnectionManagementTests: XCTestCase {
 
 private final class MemoryCredentials: ConnectionCredentials {
     var values: [String: String] = [:]
+    enum Step { case readNew, writeNew, readPrevious, removePrevious, saveFile, restorePrevious, restoreNew }
+    var beforeAccess: ((ConnectionProfile, Bool, Bool) throws -> Void)?
     var rejectWrites = false
+    var rejectReplacements = false
+    var deletions = 0
     var afterWritingPassword: (() throws -> Void)?
     private func key(_ profile: ConnectionProfile) -> String { "\(profile.id)|\(profile.host)|\(profile.port)|\(profile.username)" }
-    func password(for profile: ConnectionProfile) throws -> String? { values[key(profile)] }
+    func password(for profile: ConnectionProfile) throws -> String? {
+        try beforeAccess?(profile, false, false)
+        return values[key(profile)]
+    }
     func setPassword(_ password: String?, for profile: ConnectionProfile) throws {
-        if rejectWrites { throw ProfileError("测试钥匙串拒绝写入") }
+        try beforeAccess?(profile, true, password == nil)
+        if password == nil { deletions += 1 }
+        if rejectWrites || (rejectReplacements && password != nil) { throw ProfileError("测试钥匙串拒绝写入") }
         values[key(profile)] = password
         if password != nil { try afterWritingPassword?() }
     }

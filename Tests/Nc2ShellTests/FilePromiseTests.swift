@@ -7,7 +7,7 @@ import Nc2ShellCore
 final class FilePromiseTests: XCTestCase {
     @MainActor
     func testPromisePreservesFilenameAndKeepsItsDelegateAlive() {
-        let model = RemoteFilesModel()
+        let model = RemoteFilesModel(environment: makeTestEnvironment())
         for mode: UInt32 in [0o100600, 0o040700] {
             let file = RemoteFile(name: "中文 空格 #.txt", size: 3, mode: mode)
             let promise: NSFilePromiseProvider = RemoteDownloadPromise(file: file, directory: "/remote", connectionID: model.connectionID, model: model)
@@ -20,7 +20,7 @@ final class FilePromiseTests: XCTestCase {
 
     @MainActor
     func testDisconnectedModelRejectsPromiseAndCompletesDownloadFailureOnce() {
-        let model = RemoteFilesModel(), file = RemoteFile(name: "file", size: 1, mode: 0o100600)
+        let model = RemoteFilesModel(environment: makeTestEnvironment()), file = RemoteFile(name: "file", size: 1, mode: 0o100600)
         XCTAssertNil(model.promiseProvider(for: file))
         var calls = 0
         model.download(file, to: URL(fileURLWithPath: "/tmp/not-written"), expectedPath: "/remote", connectionID: model.connectionID, revision: model.locationRevision) { error in
@@ -32,7 +32,7 @@ final class FilePromiseTests: XCTestCase {
 
     @MainActor
     func testPromiseWithReleasedModelFinishesWithError() async {
-        var model: RemoteFilesModel? = RemoteFilesModel()
+        var model: RemoteFilesModel? = RemoteFilesModel(environment: makeTestEnvironment())
         let file = RemoteFile(name: "file", size: 1, mode: 0o100600)
         let promise = RemoteDownloadPromise(file: file, directory: "/remote", connectionID: model!.connectionID, model: model!)
         weak let weakModel = model
@@ -66,7 +66,7 @@ final class FilePromiseTests: XCTestCase {
 
     @MainActor
     func testPromiseDoesNotRegisterRecoveryAfterBrowsingAwayAndBack() async throws {
-        let (session, model, root, manager) = try await connected(recovery: true)
+        let (session, model, root, manager) = try await connected()
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let file = try XCTUnwrap(model.files.first)
         let promise = try XCTUnwrap(model.promiseProvider(for: file) as? RemoteDownloadPromise)
@@ -85,22 +85,17 @@ final class FilePromiseTests: XCTestCase {
     }
 
     @MainActor
-    private func connected(recovery: Bool = false) async throws -> (TerminalSession, RemoteFilesModel, URL, TransferRecoveryManager) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+    private func connected() async throws -> (TerminalSession, RemoteFilesModel, URL, TransferRecoveryManager) {
+        let fixture = try loopbackFixture()
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("promises-\(UUID())")
         for name in ["a", "b"] {
             try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true)
         }
         for name in ["one.txt", "two.txt"] { try Data(name.utf8).write(to: root.appendingPathComponent("a/\(name)")) }
-        let profile = ConnectionProfile(name: "Finder 验收", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: makeTestDirectoryBookmarks()) { profile, control in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: control))
-        }
-        let model = RemoteFilesModel()
+        let profile = fixture.profile("Finder 验收")
+        let session = TerminalSession(profile: profile, environment: makeTestEnvironment(), argumentBuilder: fixture.arguments)
         let manager = TransferRecoveryManager(store: TransferRecoveryStore(directoryURL: root.appendingPathComponent("records")))
-        if recovery { model.configureRecovery(manager, profile: profile) }
+        let model = RemoteFilesModel(environment: makeTestEnvironment(recovery: manager))
         do {
             session.start()
             try await eventually { session.state == .connected }
@@ -111,15 +106,6 @@ final class FilePromiseTests: XCTestCase {
             throw error
         }
         return (session, model, root, manager)
-    }
-
-    @MainActor
-    private func eventually(_ predicate: () -> Bool) async throws {
-        for _ in 0..<150 {
-            if predicate() { return }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        throw ProfileError("等待 Finder 测试连接或目录超时")
     }
 
     @MainActor

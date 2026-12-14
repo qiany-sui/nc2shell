@@ -3,30 +3,6 @@ import Nc2ShellCore
 @testable import Nc2Shell
 
 final class TransferConflictIntegrationTests: XCTestCase {
-    @MainActor
-    private func connected() async throws -> (TerminalSession, SFTPClient, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else {
-            throw XCTSkip("运行 scripts/integration-smoke.py 才会启用隔离 SSH 联调")
-        }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "冲突测试", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, controlPath in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] +
-                (try SSHCommand.arguments(profile: profile, controlPath: controlPath))
-        }
-        session.start()
-        for _ in 0..<150 {
-            if session.state == .connected { break }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        XCTAssertEqual(session.state, .connected)
-        let client = try SFTPClient(profile: profile, controlPath: XCTUnwrap(session.controlPath))
-        let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("conflicts-\(UUID())")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        return (session, client, root)
-    }
-
     private func write(_ root: URL, _ name: String, _ text: String) throws -> URL {
         let url = root.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -38,7 +14,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testReplaceStagesFilesAndWholeDirectoriesInBothDirections() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source.txt", "new contents"), target = try write(root, "target.txt", "old")
         let result = try await client.upload(local: source, remote: target.path, resolveConflict: { conflict in
@@ -63,7 +39,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testMergeAsksForNestedCollisionsAndSkipContinuesBothDirections() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         for name in ["source", "target", "download"] { _ = try write(root, "\(name)/nested/collision.txt", name) }
         _ = try write(root, "source/z-new.txt", "new")
@@ -84,7 +60,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testKeepBothUsesAvailableNamesAndFinderRootCannotRename() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source.txt", "new"), target = try write(root, "中文.txt", "old")
         _ = try write(root, "中文 (2).txt", "occupied")
@@ -106,7 +82,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testCrossTypeReplacementAndSymbolicLinkTargetsAreRejected() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source.txt", "new")
         _ = try write(root, "target-dir/old.txt", "old")
@@ -135,7 +111,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testCancelledStagingAndInvalidSourcePreserveOldContents() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let target = try write(root, "target.txt", "old"), large = root.appendingPathComponent("large.bin")
         try Data(repeating: 42, count: 100_000).write(to: large)
@@ -162,7 +138,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testCancelWakesResolverThatIgnoresTaskCancellation() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source", "new"), target = try write(root, "target", "old")
         let gate = ConflictTestGate()
@@ -187,7 +163,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testFailedInstallRestoresOriginalAndInterruptedBackupReportsRecoveryLocation() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source", "new")
         let denied = try write(root, "nc2-denied-install", "old")
@@ -222,7 +198,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testCancelledDownloadStagingAndChangedDestinationPreserveOriginal() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("source")
         try Data(repeating: 8, count: 100_000).write(to: source)
@@ -247,7 +223,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testMergeRejectsSourceDirectoryReplacedBySymbolicLinkWhileChoosing() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         _ = try write(root, "source/original", "source")
         _ = try write(root, "elsewhere/unrelated", "must not transfer")
@@ -261,11 +237,13 @@ final class TransferConflictIntegrationTests: XCTestCase {
             })
             XCTFail("等待期间的源目录链接替换必须拒绝")
         } catch {
-            // Foundation 的目录枚举拒绝作为根传入的链接；必须确认拒绝发生在来源处。
-            let failure = error as NSError
-            XCTAssertEqual(failure.domain, NSCocoaErrorDomain)
-            XCTAssertEqual(failure.userInfo[NSFilePathErrorKey] as? String, source.path)
+            // 传输引擎必须在枚举前明确拒绝被替换的来源，不能继续读取链接目标。
+            guard case SFTPError.message(let reason) = error else { return XCTFail(error.localizedDescription) }
+            XCTAssertTrue(reason.contains("符号链接"), reason)
+            XCTAssertTrue(reason.hasSuffix(source.path), reason)
         }
+        XCTAssertEqual(try read(root.appendingPathComponent("original-source/original")), "source")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.path), ["old"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("unrelated").path))
         XCTAssertEqual(try read(root.appendingPathComponent("elsewhere/unrelated")), "must not transfer")
         XCTAssertEqual(try read(target.appendingPathComponent("old")), "old")
@@ -273,7 +251,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testFinderMergeKeepsRootNameAndCanRenameNestedConflicts() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         _ = try write(root, "source/item.txt", "new")
         _ = try write(root, "finder-target/item.txt", "old")
@@ -294,7 +272,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testDisconnectedChannelWakesPendingConflict() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source", "new"), target = try write(root, "target", "old")
         let gate = ConflictTestGate(), entered = expectation(description: "已开始等待"), finished = expectation(description: "断线释放等待")
@@ -318,7 +296,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testSameSizeRemoteChangeWhileChoosingRefusesReplacement() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source", "NEW"), target = try write(root, "target", "OLD")
         let manager = FileManager.default
@@ -345,7 +323,7 @@ final class TransferConflictIntegrationTests: XCTestCase {
 
     @MainActor
     func testSameSizeRemoteChangeDuringStagingRefusesReplacement() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("large-source")
         try Data(repeating: 42, count: 70_000).write(to: source)

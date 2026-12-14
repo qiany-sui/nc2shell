@@ -5,12 +5,9 @@ import XCTest
 final class SFTPPipelineIntegrationTests: XCTestCase {
     @MainActor
     private func connected() async throws -> (TerminalSession, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "流水线测试", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, controlPath in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: controlPath))
-        }
+        let fixture = try loopbackFixture()
+        let profile = fixture.profile("流水线测试")
+        let session = TerminalSession(profile: profile, environment: makeTestEnvironment(), argumentBuilder: fixture.arguments)
         session.start()
         for _ in 0..<150 {
             if session.state == .connected { break }

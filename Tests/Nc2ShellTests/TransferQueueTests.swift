@@ -6,25 +6,6 @@ import Nc2ShellCore
 
 final class TransferQueueTests: XCTestCase {
     @MainActor
-    private func connected(present: @escaping TransferConflictPrompt.Presenter) async throws -> (TerminalSession, RemoteFilesModel, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "冲突面板测试", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, control in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: control))
-        }
-        session.start()
-        try await eventually { session.state == .connected }
-        let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("conflict-model-\(UUID())")
-        for name in ["remote", "local", "next"] { try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true) }
-        let model = RemoteFilesModel(conflictPresenter: present)
-        model.connect(profile: profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.appendingPathComponent("remote").path)
-        try await eventually { model.canTransfer }
-        return (session, model, root)
-    }
-
-    @MainActor
     func testTransferConfirmationsRejectRefreshedDirectory() async throws {
         try await checkStaleTransferConfirmations(roundTrip: false)
     }
@@ -36,7 +17,7 @@ final class TransferQueueTests: XCTestCase {
 
     @MainActor
     private func checkStaleTransferConfirmations(roundTrip: Bool) async throws {
-        let (session, model, root) = try await connected { _, _, reply in reply(.skip, false); return {} }
+        let (session, model, root) = try await connectedQueue(serial: true)
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("local/upload.txt")
         try Data([1]).write(to: source)
@@ -84,9 +65,58 @@ final class TransferQueueTests: XCTestCase {
     }
 
     @MainActor
+    func testRetargetedSecondSourceInBatchIsRejectedAfterFirstConflict() async throws {
+        var reply: TransferConflictPrompt.Reply?
+        let (session, model, root) = try await connectedQueue(serial: true) { _, _, respond in
+            reply = respond
+            return {}
+        }
+        defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let manager = FileManager.default
+        let first = root.appendingPathComponent("local/first")
+        let alias = root.appendingPathComponent("local/subfolder")
+        let intended = root.appendingPathComponent("intended")
+        let other = root.appendingPathComponent("other")
+        for folder in [intended, other] { try manager.createDirectory(at: folder, withIntermediateDirectories: false) }
+        try Data("intended".utf8).write(to: intended.appendingPathComponent("second"))
+        try Data("unrelated".utf8).write(to: other.appendingPathComponent("second"))
+        try manager.createSymbolicLink(at: alias, withDestinationURL: intended)
+        try Data("first".utf8).write(to: first)
+        let existing = root.appendingPathComponent("remote/first")
+        try Data("old".utf8).write(to: existing)
+        model.upload([first, alias.appendingPathComponent("second")], expectedPath: model.path,
+                     connectionID: model.connectionID, revision: model.locationRevision)
+        try await eventually { reply != nil }
+        try manager.removeItem(at: alias)
+        try manager.createSymbolicLink(at: alias, withDestinationURL: other)
+        try XCTUnwrap(reply)(.skip, false)
+        try await eventually { model.canTransfer }
+        let item = try XCTUnwrap(model.transferItems.last)
+        XCTAssertEqual(item.state, .failed)
+        XCTAssertTrue(item.detail?.contains("本地路径") == true)
+        XCTAssertFalse(manager.fileExists(atPath: root.appendingPathComponent("remote/second").path))
+        XCTAssertEqual(try Data(contentsOf: existing), Data("old".utf8))
+
+        // 新一轮排队会重新采集路径，仍必须依据首次执行时记录的第二项来源判断。
+        model.recoverTransfer(item.recoveryID)
+        try await eventually { model.canTransfer }
+        XCTAssertEqual(model.transferItems.last?.state, .failed)
+        XCTAssertTrue(model.transferItems.last?.detail?.contains("规范路径") == true)
+        XCTAssertFalse(manager.fileExists(atPath: root.appendingPathComponent("remote/second").path))
+        try manager.removeItem(at: alias)
+        try manager.createSymbolicLink(at: alias, withDestinationURL: intended)
+        guard model.canRecover(item) else { return XCTFail("拒绝改指后仍应允许恢复原路径") }
+        model.recoverTransfer(item.recoveryID)
+        try await eventually { model.canTransfer }
+        XCTAssertEqual(model.transferItems.last?.state, .completed)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("remote/second")), Data("intended".utf8))
+        XCTAssertEqual(try Data(contentsOf: existing), Data("old".utf8))
+    }
+
+    @MainActor
     func testAcceptsAnotherUploadWhileConflictWaitsAndKeepsCapturedTarget() async throws {
         var reply: TransferConflictPrompt.Reply?
-        let (session, model, root) = try await connected { _, _, respond in reply = respond; return {} }
+        let (session, model, root) = try await connectedQueue(serial: true) { _, _, respond in reply = respond; return {} }
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let first = root.appendingPathComponent("local/first.txt")
         let second = root.appendingPathComponent("local/second.txt")
@@ -105,7 +135,7 @@ final class TransferQueueTests: XCTestCase {
 
     @MainActor
     func testPauseResumeAndNavigationKeepQueuedPathsAndAllowNewDirectoryUploads() async throws {
-        let (session, model, root) = try await connected { _, _, reply in reply(.skip, false); return {} }
+        let (session, model, root) = try await connectedQueue(serial: true)
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let a = root.appendingPathComponent("local/a.bin"), b = root.appendingPathComponent("local/b.txt"), c = root.appendingPathComponent("local/c.txt")
         try Data(repeating: 7, count: 1_048_576).write(to: a)
@@ -132,8 +162,8 @@ final class TransferQueueTests: XCTestCase {
     }
 
     @MainActor
-    func testFailedRetryIsNewTaskKeepsOriginalTargetAndReconnectCannotRetryOldWork() async throws {
-        let (session, model, root) = try await connected { _, _, reply in reply(.skip, false); return {} }
+    func testRecoveryCreatesNewAttemptKeepsOriginalTargetAndCannotRunAfterSuccess() async throws {
+        let (session, model, root) = try await connectedQueue(serial: true)
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("local/missing.txt")
         model.upload([source], expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
@@ -143,23 +173,28 @@ final class TransferQueueTests: XCTestCase {
         try Data("recovered".utf8).write(to: source)
         model.browse(root.appendingPathComponent("next").path)
         try await eventually { model.canTransfer }
-        model.retryTransfer(failed.id)
+        let task = failed.recoveryID
+        XCTAssertTrue(model.canRecover(failed))
+        model.recoverTransfer(task)
         try await eventually { model.canTransfer }
         XCTAssertEqual(model.transferItems.map(\.state), [.failed, .completed])
-        XCTAssertNotEqual(model.transferItems[0].id, model.transferItems[1].id)
+        let attempt = try XCTUnwrap(model.transferItems.last)
+        XCTAssertNotEqual(failed.id, attempt.id)
+        XCTAssertEqual(attempt.recoveryID, task)
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("remote/missing.txt")), "recovered")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("next/missing.txt").path))
         model.disconnect()
         model.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.appendingPathComponent("remote").path)
         try await eventually { model.canTransfer }
-        XCTAssertFalse(model.canRetry(failed))
-        model.retryTransfer(failed.id)
+        XCTAssertFalse(model.canRecover(failed))
+        model.recoverTransfer(task)
+        XCTAssertNotNil(model.error)
         XCTAssertEqual(model.transferItems.count, 2)
     }
 
     @MainActor
     func testCancelQueuedFinderGroupCompletesEveryCallbackOnceWithoutReusingPromise() async throws {
-        let (session, model, root) = try await connected { _, _, reply in reply(.skip, false); return {} }
+        let (session, model, root) = try await connectedQueue(serial: true)
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         for name in ["a.txt", "b.txt"] { try Data([1]).write(to: root.appendingPathComponent("remote/" + name)) }
         let source = root.appendingPathComponent("local/block.bin")
@@ -180,7 +215,7 @@ final class TransferQueueTests: XCTestCase {
         let waiting = model.transferItems[1]
         model.cancelQueuedTransfer(waiting.id)
         try await eventually { callbacks == [1, 1] }
-        XCTAssertEqual(waiting.state, .cancelled); XCTAssertFalse(model.canRetry(waiting))
+        XCTAssertEqual(waiting.state, .cancelled); XCTAssertTrue(model.canRecover(waiting))
         model.resumeTransfer(upload.id)
         try await eventually { model.canTransfer }
         XCTAssertEqual(callbacks, [1, 1])
@@ -190,7 +225,7 @@ final class TransferQueueTests: XCTestCase {
 
     @MainActor
     func testDisconnectWakesPausedTaskAndFailsWaitingTasksWithoutResumingOnReconnect() async throws {
-        let (session, model, root) = try await connected { _, _, reply in reply(.skip, false); return {} }
+        let (session, model, root) = try await connectedQueue(serial: true)
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("local/a.bin")
         try Data(repeating: 2, count: 1_048_576).write(to: source)
@@ -203,12 +238,12 @@ final class TransferQueueTests: XCTestCase {
         model.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.appendingPathComponent("remote").path)
         try await eventually { model.canTransfer }
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("remote/a.bin").path))
-        XCTAssertFalse(model.transferItems.contains { model.canRetry($0) })
+        XCTAssertTrue(model.transferItems.allSatisfy { model.canRecover($0) })
     }
 
     @MainActor
     func testDropParsingRejectsDirectoryRoundTripWhileAnotherTransferIsPaused() async throws {
-        let (session, model, root) = try await connected { _, _, reply in reply(.skip, false); return {} }
+        let (session, model, root) = try await connectedQueue(serial: true)
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("local/drop.txt")
         try Data([2]).write(to: source)
@@ -233,7 +268,7 @@ final class TransferQueueTests: XCTestCase {
 
     @MainActor
     func testRunningPauseStopsProgressAndCancelAllowsNextQueuedTask() async throws {
-        let (session, model, root) = try await connected { _, _, reply in reply(.skip, false); return {} }
+        let (session, model, root) = try await connectedQueue(serial: true)
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let large = root.appendingPathComponent("local/large.bin"), next = root.appendingPathComponent("local/next.txt")
         try Data(repeating: 5, count: 8 * 1_048_576).write(to: large); try Data([8]).write(to: next)
@@ -256,8 +291,8 @@ final class TransferQueueTests: XCTestCase {
 
     @MainActor
     func testQueuedPauseDoesNotBlockOtherModelAndCancellingHeadStartsNext() async throws {
-        let (session, model, root) = try await connected { _, _, reply in reply(.skip, false); return {} }
-        let other = RemoteFilesModel()
+        let (session, model, root) = try await connectedQueue(serial: true)
+        let other = RemoteFilesModel(environment: makeTestEnvironment(serial: true))
         defer { other.disconnect(); model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         other.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.appendingPathComponent("next").path)
         try await eventually { other.canTransfer }
@@ -286,7 +321,7 @@ final class TransferQueueTests: XCTestCase {
 
     @MainActor
     func testRelocateUsesFileOperationLockAndReportsSkippedItemsAccurately() async throws {
-        let (session, model, root) = try await connected { _, _, reply in reply(.skip, false); return {} }
+        let (session, model, root) = try await connectedQueue(serial: true)
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         for name in ["a.txt", "b.txt"] { try Data([4]).write(to: root.appendingPathComponent("remote/" + name)) }
         try Data([9]).write(to: root.appendingPathComponent("next/a.txt"))
@@ -311,8 +346,8 @@ final class TransferQueueTests: XCTestCase {
     }
 
     @MainActor
-    func testConflictCancelIsCancelledForOrdinaryTransferAndFinderWithoutRetry() async throws {
-        let (session, model, root) = try await connected { _, _, reply in reply(.cancel, false); return {} }
+    func testConflictCancelKeepsRecoveryForOrdinaryTransferAndFinderWithoutAutomaticRetry() async throws {
+        let (session, model, root) = try await connectedQueue(serial: true) { _, _, reply in reply(.cancel, false); return {} }
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("local/a.txt"), remote = root.appendingPathComponent("remote/a.txt")
         try Data([1]).write(to: source); try Data([2]).write(to: remote)
@@ -320,7 +355,7 @@ final class TransferQueueTests: XCTestCase {
         try await eventually { model.canTransfer }
         let upload = try XCTUnwrap(model.transferItems.first)
         XCTAssertEqual(upload.state, .cancelled, "用户在冲突框取消不应显示为失败")
-        XCTAssertFalse(model.canRetry(upload))
+        XCTAssertTrue(model.canRecover(upload))
         let file = try XCTUnwrap(model.files.first { $0.name == "a.txt" })
         let promise = try XCTUnwrap(model.promiseProvider(for: file) as? RemoteDownloadPromise)
         var callbacks = 0
@@ -329,18 +364,9 @@ final class TransferQueueTests: XCTestCase {
         }
         try await eventually { callbacks == 1 && model.canTransfer }
         XCTAssertEqual(model.transferItems.last?.state, .cancelled)
-        XCTAssertFalse(model.canRetry(try XCTUnwrap(model.transferItems.last)))
+        XCTAssertTrue(model.canRecover(try XCTUnwrap(model.transferItems.last)))
         XCTAssertEqual(callbacks, 1)
         XCTAssertEqual(try Data(contentsOf: source), Data([1]))
         XCTAssertEqual(try Data(contentsOf: remote), Data([2]))
-    }
-
-    @MainActor
-    private func eventually(_ condition: () -> Bool) async throws {
-        for _ in 0..<150 {
-            if condition() { return }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        throw NSError(domain: "Nc2Shell.ConflictModel", code: 1, userInfo: [NSLocalizedDescriptionKey: "等待测试条件超时"])
     }
 }

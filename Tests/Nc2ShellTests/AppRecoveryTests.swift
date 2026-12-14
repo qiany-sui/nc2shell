@@ -11,31 +11,31 @@ final class AppRecoveryTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("nc2shell-exit-recovery-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let manager = TransferRecoveryManager(store: .init(directoryURL: root.appendingPathComponent("recovery")))
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), recovery: manager,
-                             sessionFactory: { profile in TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in throw ProfileError("隔离测试不启动网络") } })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), recovery: manager)
         let profile = ConnectionProfile(name: "隔离服务器", host: "example.test", username: "nc")
         let first = try manager.register(.init(account: .init(profile: profile), name: "writer 1", direction: .upload,
                                                roots: [.init(localPath: "/local/a", remotePath: "/remote/a")]))
         let second = try manager.register(.init(account: .init(profile: profile), name: "writer 2", direction: .upload,
                                                 roots: [.init(localPath: "/local/b", remotePath: "/remote/b")]))
         let session = model.connect(profile)
-        XCTAssertFalse(model.hasRunningSessions)
+        XCTAssertFalse(model.workspace.hasRunningSessions)
         var callbacks = 0
-        model.onAllSessionsEnded = {
+        model.lifecycle.onAllWorkEnded = {
             callbacks += 1
             XCTAssertTrue(manager.activeIDs.isEmpty, "退出回复必须等检查点写入完成并释放占用")
         }
         session.onEnded?()
         XCTAssertEqual(callbacks, 0)
-        manager.finish(first, completed: false)
+        await manager.finish(first, completed: false)
         await drainMainQueue()
         XCTAssertEqual(callbacks, 0, "仍有一个 writer 时不能退出")
-        manager.finish(second, completed: false)
+        await manager.finish(second, completed: false)
         await drainMainQueue()
         XCTAssertEqual(callbacks, 1)
-        XCTAssertNil(model.onAllSessionsEnded)
+        XCTAssertNil(model.lifecycle.onAllWorkEnded)
         manager.refresh()
+        await manager.waitForUpdates()
         session.onEnded?()
         session.onEnded?()
         await drainMainQueue()
@@ -48,36 +48,54 @@ final class AppRecoveryTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("nc2shell-exit-no-session-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let manager = TransferRecoveryManager(store: .init(directoryURL: root.appendingPathComponent("recovery")))
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), recovery: manager,
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), recovery: manager)
         let profile = ConnectionProfile(name: "隔离服务器", host: "example.test")
         let ticket = try manager.register(.init(account: .init(profile: profile), name: "writer", direction: .download,
                                                 roots: [.init(localPath: "/local/a", remotePath: "/remote/a")]))
         var callbacks = 0
-        model.onAllSessionsEnded = { callbacks += 1 }
-        model.disconnectAll()
+        model.lifecycle.onAllWorkEnded = { callbacks += 1 }
+        model.lifecycle.disconnectAll()
         XCTAssertEqual(callbacks, 0)
-        manager.finish(ticket, completed: false)
+        await manager.finish(ticket, completed: false)
         XCTAssertEqual(callbacks, 0, "Published 的 willChange 发生时状态尚未提交")
         await drainMainQueue()
         XCTAssertEqual(callbacks, 1)
-        XCTAssertNil(model.onAllSessionsEnded)
+        XCTAssertNil(model.lifecycle.onAllWorkEnded)
+    }
+
+    @MainActor
+    func testExitWaitsForLastExclusiveFileOperationEvenAfterSessionEnds() async {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
+        let operation = UUID()
+        XCTAssertTrue(TransferPathReservations.shared.acquireExclusive(id: operation))
+        defer { TransferPathReservations.shared.release(id: operation) }
+        var callbacks = 0
+        model.lifecycle.onAllWorkEnded = { callbacks += 1 }
+        model.lifecycle.disconnectAll()
+        XCTAssertTrue(model.lifecycle.hasActiveWork)
+        XCTAssertEqual(callbacks, 0)
+        TransferPathReservations.shared.release(id: operation)
+        await drainMainQueue()
+        XCTAssertEqual(callbacks, 1)
+        XCTAssertFalse(model.lifecycle.hasActiveWork)
     }
 
     @MainActor
     func testWorkAlreadyEndedWhileQuitConfirmationWasOpenStillCompletesOnce() async {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("nc2shell-exit-idle-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
         var callbacks = 0
-        model.onAllSessionsEnded = { callbacks += 1 }
-        model.disconnectAll()
-        model.disconnectAll()
+        model.lifecycle.onAllWorkEnded = { callbacks += 1 }
+        model.lifecycle.disconnectAll()
+        model.lifecycle.disconnectAll()
         XCTAssertEqual(callbacks, 1)
-        XCTAssertNil(model.onAllSessionsEnded)
+        XCTAssertNil(model.lifecycle.onAllWorkEnded)
     }
 
     @MainActor
@@ -85,9 +103,8 @@ final class AppRecoveryTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("nc2shell-app-recovery-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let manager = TransferRecoveryManager(store: .init(directoryURL: root.appendingPathComponent("recovery")))
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), recovery: manager,
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")), recovery: manager)
         var notifications = 0
         let observer = model.objectWillChange.sink { notifications += 1 }
         let profile = ConnectionProfile(name: "隔离服务器", host: "example.test", username: "nc")
@@ -95,13 +112,14 @@ final class AppRecoveryTests: XCTestCase {
                                          roots: [.init(localPath: "/local/file", remotePath: "/remote/file")])
         try manager.store.save(record)
         manager.refresh()
+        await manager.waitForUpdates()
         XCTAssertTrue(model.sessions.isEmpty)
         XCTAssertGreaterThan(notifications, 0)
-        XCTAssertEqual(model.recovery?.pendingRecords, [record])
+        XCTAssertEqual(model.recovery.pendingRecords, [record])
         notifications = 0
-        try manager.removeRecord(record.id)
+        try await manager.removeRecord(record)
         XCTAssertGreaterThan(notifications, 0)
-        XCTAssertEqual(model.recovery?.pendingRecords, [])
+        XCTAssertEqual(model.recovery.pendingRecords, [])
         withExtendedLifetime(observer) {}
     }
 

@@ -4,29 +4,46 @@ import Nc2ShellCore
 
 final class ResumeTransferIntegrationTests: XCTestCase {
     @MainActor
-    private func connected() async throws -> (TerminalSession, SFTPClient, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "续传测试", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, controlPath in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: controlPath))
-        }
-        session.start()
-        for _ in 0..<150 {
-            if session.state == .connected { break }
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        XCTAssertEqual(session.state, .connected)
-        let client = try SFTPClient(profile: profile, controlPath: XCTUnwrap(session.controlPath))
-        let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("resume-\(UUID())")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        return (session, client, root)
+    func testSkippedConflictBoundsRequestsAndStillRejectsSameTimestampEditsOnReplay() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("incoming"), target = root.appendingPathComponent("existing")
+        try Data("incoming".utf8).write(to: source)
+        let old = Data(repeating: 9, count: 32769)
+        try old.write(to: target)
+        let time = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: time], ofItemAtPath: target.path)
+        let checkpoint = try TransferCheckpoint(fileURL: root.appendingPathComponent("skip.json"))
+        try Data().write(to: root.appendingPathComponent(".nc2-resume-trace-enabled"))
+        let trace = root.appendingPathComponent(".nc2-resume-trace.jsonl")
+        try Data().write(to: trace)
+        let result = try await client.upload(local: source, remote: target.path, resolveConflict: { _ in
+            let requests = try String(contentsOf: trace, encoding: .utf8).split(separator: "\n")
+            XCTAssertLessThanOrEqual(requests.count, 3, "已知长度时不应预读完整窗口的 EOF")
+            return .skip
+        }, checkpoint: checkpoint)
+        XCTAssertEqual(result.skippedCount, 1)
+        let requests = try String(contentsOf: trace, encoding: .utf8).split(separator: "\n")
+        XCTAssertLessThanOrEqual(requests.count, 6, "跳过前后不应重复计算第三次完整摘要")
+        XCTAssertEqual(try Data(contentsOf: target), old)
+        var changed = old
+        changed[8192] = 7
+        try changed.write(to: target)
+        try FileManager.default.setAttributes([.modificationDate: time], ofItemAtPath: target.path)
+        do {
+            _ = try await client.upload(local: source, remote: target.path, resolveConflict: { _ in
+                XCTFail("恢复应验证原跳过记录")
+                return .replace
+            }, checkpoint: try TransferCheckpoint(fileURL: checkpoint.fileURL))
+            XCTFail("同大小同时间戳外部修改不能作为已跳过内容复用")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("已变化"), error.localizedDescription) }
+        XCTAssertEqual(try Data(contentsOf: target), changed)
     }
 
     @MainActor
     func testCancelledFilesResumeWithFreshClientAndCheckpointInBothDirections() async throws {
         for upload in [true, false] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
             try Data().write(to: root.appendingPathComponent(".nc2-resume-trace-enabled"))
@@ -70,7 +87,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
     @MainActor
     func testSourceChangeAndTemporaryContentChangeRefuseResume() async throws {
         for changeSource in [true, false] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
             try Data(repeating: 1, count: 100_000).write(to: source)
@@ -96,7 +113,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
     @MainActor
     func testDirectoryAndBatchReuseCompletedItemsAcrossFreshContexts() async throws {
         for upload in [true, false] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
             try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
@@ -132,7 +149,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
     func testConflictChoicesPersistForReplaceKeepBothMergeAndSkip() async throws {
         for upload in [true, false] {
             for choice in [TransferConflictChoice.replace, .keepBoth, .merge, .skip] {
-                let (session, client, root) = try await connected()
+                let (session, client, root) = try await connectedSFTP()
                 defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
                 let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
                 try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
@@ -164,7 +181,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
     @MainActor
     func testDefiniteInstallFailureRestoresOldTargetAndUncertainInstallNeverRunsAgain() async throws {
         for uncertain in [false, true] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = root.appendingPathComponent("source"), target = root.appendingPathComponent(uncertain ? "nc2-delay-rename" : "nc2-denied-install")
             try Data("new".utf8).write(to: source)
@@ -199,7 +216,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
     @MainActor
     func testMergeRejectsUnrecordedTargetMembersAndChangedCompletedContent() async throws {
         for extraMember in [true, false] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
             try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
@@ -223,7 +240,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
 
     @MainActor
     func testCheckpointWriteFailureStopsBeforeInstallingAndPreservesDamagedRecord() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
         try Data(repeating: 4, count: 150_000).write(to: source)
@@ -264,7 +281,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
 
     @MainActor
     func testSecondCheckpointInstanceCannotWriteWhileFirstTransferIsPaused() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
         try Data(repeating: 5, count: 100_000).write(to: source)
@@ -288,7 +305,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
 
     @MainActor
     func testUnknownRemoteAttributesAllowInitialTransferButRefuseResume() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("nc2-estimate-unknown-size")
         let data = Data(repeating: 6, count: 100_000); try data.write(to: source)
@@ -309,7 +326,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
     @MainActor
     func testChangedDirectoryMembersAndSymlinkedTemporaryAreRejected() async throws {
         for symlink in [true, false] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
             try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
@@ -334,7 +351,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
 
     @MainActor
     func testCheckpointCannotRedirectTemporaryIdentifierOrFinalTarget() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
         try Data(repeating: 4, count: 100_000).write(to: source)
@@ -364,7 +381,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
 
     @MainActor
     func testLocalDirectoryAliasCannotRedirectResumedDownload() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("source"), first = root.appendingPathComponent("first"), other = root.appendingPathComponent("other")
         try Data(repeating: 9, count: 100_000).write(to: source)
@@ -386,7 +403,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
 
     @MainActor
     func testMasterConnectionLossThenNewLoginResumesPersistedFile() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target"), checkpointURL = root.appendingPathComponent("checkpoint.json")
         let data = Data(repeating: 11, count: 150_000); try data.write(to: source)
@@ -419,7 +436,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
     @MainActor
     func testNestedMergeKeepsSkippedAndRenamedChildrenAcrossResume() async throws {
         for upload in [true, false] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
             for directory in [source, target] { try FileManager.default.createDirectory(at: directory.appendingPathComponent("nested"), withIntermediateDirectories: true) }
@@ -451,7 +468,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
     @MainActor
     func testChangedDestinationWithSameSizeAndTimestampCannotBeReplacedOnResume() async throws {
         for upload in [true, false] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
             try Data(repeating: 6, count: 100_000).write(to: source); try Data("old".utf8).write(to: target)
@@ -479,8 +496,56 @@ final class ResumeTransferIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testInPlaceEditOfDownloadedBytesBeforeInstallPreservesOriginalTarget() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
+        let original = Data("original".utf8)
+        try original.write(to: target)
+        try Data(repeating: 17, count: 65_536).write(to: source)
+        let checkpoint = try TransferCheckpoint(fileURL: root.appendingPathComponent("checkpoint.json"))
+        do {
+            _ = try await client.download(remote: source.path, local: target, resolveConflict: { _ in .replace }, checkpoint: checkpoint) { bytes in
+                guard bytes == 65_536 else { return }
+                do {
+                    let temporary = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                        .first { $0.lastPathComponent.hasPrefix(".nc2shell-download-") })
+                    let handle = try FileHandle(forWritingTo: temporary)
+                    try handle.write(contentsOf: Data([1]))
+                    try handle.close()
+                } catch { XCTFail("未能准备同 inode 改写：\(error)") }
+            }
+            XCTFail("暂存与实际接收内容不同，不能替换原目标")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("校验") || error.localizedDescription.contains("变化"))
+        }
+        XCTAssertEqual(try Data(contentsOf: target), original)
+    }
+
+    @MainActor
+    func testChangedRegularFileBeforeRenameAndDeleteIsRetained() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        for rename in [true, false] {
+            let name = rename ? "rename" : "delete"
+            let source = root.appendingPathComponent(name)
+            try Data([1]).write(to: source)
+            let list = try await client.list(path: root.path)
+            let selected = try XCTUnwrap(list.files.first { $0.name == name })
+            let replacement = Data([2, 3])
+            try replacement.write(to: source, options: .atomic)
+            do {
+                if rename { try await client.rename(selected, in: root.path, to: "renamed") }
+                else { try await client.delete(selected, in: root.path) }
+                XCTFail("选中后发生可检测的替换，必须重新确认")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("变化")) }
+            XCTAssertEqual(try Data(contentsOf: source), replacement)
+        }
+    }
+
+    @MainActor
     func testHardLinkedDownloadTemporaryCannotModifyUnrelatedFile() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target"), checkpointURL = root.appendingPathComponent("checkpoint.json")
         try Data(repeating: 15, count: 100_000).write(to: source)
@@ -502,7 +567,7 @@ final class ResumeTransferIntegrationTests: XCTestCase {
 
     @MainActor
     func testHardLinkAddedAfterOpeningDownloadStopsFurtherWrites() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target"), victim = root.appendingPathComponent("unrelated-victim")
         try Data(repeating: 16, count: 100_000).write(to: source)

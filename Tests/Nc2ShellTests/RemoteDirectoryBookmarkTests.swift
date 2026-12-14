@@ -84,6 +84,19 @@ final class RemoteDirectoryBookmarkTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), corrupted)
     }
 
+    @MainActor
+    func testAnotherWindowCannotOverwriteNewerBookmarks() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = RemoteBookmarkStore(fileURL: root.appendingPathComponent("bookmarks.json"))
+        let first = RemoteDirectoryBookmarks(store: store), second = RemoteDirectoryBookmarks(store: store)
+        let profile = ConnectionProfile(name: "fixture", host: "host.test")
+        try first.toggle("/first", profile: profile)
+        XCTAssertThrowsError(try second.toggle("/second", profile: profile))
+        XCTAssertEqual(try store.load().map(\.path), ["/first"])
+        XCTAssertTrue(second.bookmarks.isEmpty)
+    }
+
     private func temporaryDirectory() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("nc2shell-bookmark-state-\(UUID().uuidString)")
     }

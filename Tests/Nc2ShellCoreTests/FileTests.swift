@@ -80,6 +80,35 @@ final class FileTests: XCTestCase {
         return result
     }
 
+    func testRemotePathIdentityDoesNotNormalizeUnicodeSpelling() throws {
+        let composed = "caf\u{e9}", decomposed = "cafe\u{301}"
+        XCTAssertEqual(composed, decomposed)
+        let first = RemoteFile(name: composed, size: 8, mode: 0o100600)
+        let second = RemoteFile(name: decomposed, size: 8, mode: 0o100600)
+        XCTAssertNotEqual(first, second)
+        let a = RecoverableTransfer.Root(localPath: "/target", remotePath: "/\(composed)")
+        let b = RecoverableTransfer.Root(localPath: "/target", remotePath: "/\(decomposed)")
+        XCTAssertNotEqual(a, b)
+        let snapshot = TransferCheckpoint.Snapshot(directory: false, size: 8, modified: 1)
+        let left = TransferCheckpoint.Snapshot(directory: true, children: [composed: snapshot])
+        let right = TransferCheckpoint.Snapshot(directory: true, children: [decomposed: snapshot])
+        XCTAssertNotEqual(left, right)
+        let original = TransferCleanupPlan.Item(path: a.remotePath, remote: true, snapshot: snapshot, localDevice: nil)
+        let changed = TransferCleanupPlan.Item(path: b.remotePath, remote: true, snapshot: snapshot, localDevice: nil)
+        XCTAssertNotEqual(original, changed)
+    }
+
+    func testCheckpointCannotRebindToCanonicallyEquivalentRemoteName() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let cp = try TransferCheckpoint(fileURL: folder.appendingPathComponent("checkpoint.json"))
+        try cp.begin(); defer { cp.end() }
+        let first = "/caf\u{e9}", second = "/cafe\u{301}"
+        try cp.bindRoot(source: first, requested: "/out", upload: false, resolvedSource: first, resolvedTarget: "/out")
+        XCTAssertThrowsError(try cp.bindRoot(source: second, requested: "/out", upload: false, resolvedSource: second, resolvedTarget: "/out"))
+    }
+
     func testRejectsTruncatedAndOversizedWireStrings() throws {
         var reader = SFTPReader(Data([0, 0, 0, 8, 65]))
         XCTAssertThrowsError(try reader.string())

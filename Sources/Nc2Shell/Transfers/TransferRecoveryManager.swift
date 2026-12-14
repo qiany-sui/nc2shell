@@ -1,0 +1,214 @@
+import Foundation
+import Combine
+import Nc2ShellCore
+
+struct TransferRecoveryTicket {
+    let record: RecoverableTransfer
+    let token: UUID
+    let manager: TransferRecoveryManager
+    fileprivate let preparation: Task<Void, Error>
+
+    @MainActor
+    func ready() async throws {
+        try await preparation.value
+        guard manager.owns(self) else { throw ProfileError("任务占用已失效，请重新检查。") }
+    }
+}
+
+@MainActor
+final class TransferRecoveryManager: ObservableObject {
+    @Published private(set) var records: [RecoverableTransfer] = []
+    @Published private(set) var error: String?
+    let store: TransferRecoveryStore
+    private let io = DispatchQueue(label: "nc2shell.transfer-recovery", qos: .utility)
+    @Published private var leases: [UUID: UUID] = [:]
+    private var lastUpdate: Task<Void, Never>?
+    private var verified: [UUID: TransferRecoveryStore.Descriptor] = [:]
+
+    init(store: TransferRecoveryStore) {
+        self.store = store
+        refresh()
+    }
+
+    var activeIDs: Set<UUID> { Set(leases.keys) }
+    var activity: AnyPublisher<Bool, Never> {
+        $leases.map { !$0.isEmpty }.removeDuplicates().eraseToAnyPublisher()
+    }
+    var pendingRecords: [RecoverableTransfer] { records.filter { leases[$0.id] == nil } }
+
+    func canRecover(_ id: UUID) -> Bool {
+        leases[id] == nil && records.contains { $0.id == id && $0.cleanupStartedAt == nil }
+    }
+
+    private func perform<T: Sendable>(_ work: @escaping @Sendable (TransferRecoveryStore) throws -> T) async throws -> T {
+        let store = store
+        return try await withCheckedThrowingContinuation { continuation in
+            io.async { continuation.resume(with: Result { try work(store) }) }
+        }
+    }
+
+    private enum Change { case refresh, register, modify }
+
+    // 同时按提交顺序发布结果，避免一次较早的刷新覆盖已经完成的登记或删除。
+    private func update(_ change: @escaping @Sendable (TransferRecoveryStore, [RecoverableTransfer]) throws -> [RecoverableTransfer],
+                        mode: Change = .modify,
+                        onFailure: @escaping @MainActor (Error) -> Void = { _ in }) -> Task<Void, Error> {
+        let previous = lastUpdate
+        let task = Task {
+            await previous?.value
+            let current = records
+            // 首次载入失败时，空数组不能代表磁盘上没有任务。只有完整重读成功才能继续变更。
+            let retryLoad = mode != .refresh && self.error != nil
+            do {
+                let previous = verified
+                let (next, checked) = try await perform { store in
+                    let known = try retryLoad ? store.load() : current
+                    let checked = try mode == .register ? store.verify(known, reusing: previous) : nil
+                    return (try change(store, known), checked)
+                }
+                if let checked { verified = checked }
+                else if next != current || mode == .refresh { verified.removeAll() }
+                if next != current { records = next }
+                if mode == .refresh || retryLoad { self.error = nil }
+            } catch {
+                onFailure(error)
+                throw error
+            }
+        }
+        lastUpdate = Task { _ = await task.result }
+        return task
+    }
+
+    func refresh() {
+        _ = update({ store, _ in try store.load() }, mode: .refresh, onFailure: { self.error = "读取恢复记录失败：\($0.localizedDescription)" })
+    }
+
+    func waitForUpdates() async { await lastUpdate?.value }
+
+    func register(_ record: RecoverableTransfer) throws -> TransferRecoveryTicket {
+        guard leases[record.id] == nil else { throw ProfileError("此任务已在传输或排队中。") }
+        let token = claim(record.id)
+        let preparation = update({ store, records in
+            try store.register(record)
+            return (records + [record]).sorted {
+                $0.createdAt == $1.createdAt ? $0.id.uuidString < $1.id.uuidString : $0.createdAt < $1.createdAt
+            }
+        }, mode: .register, onFailure: { failure in
+            self.error = "登记恢复任务失败：\(failure.localizedDescription)"
+            self.release(record.id, token: token)
+        })
+        return TransferRecoveryTicket(record: record, token: token, manager: self, preparation: preparation)
+    }
+
+    func acquire(_ id: UUID, profile: ConnectionProfile, allowingCleanup: Bool = false) throws -> TransferRecoveryTicket {
+        guard leases[id] == nil else { throw ProfileError("此任务已在其他会话传输或排队中。") }
+        guard let record = records.first(where: { $0.id == id }), record.account.matches(profile) else {
+            throw ProfileError("恢复记录与当前服务器或账户不匹配，请连接原服务器。")
+        }
+        guard allowingCleanup || record.cleanupStartedAt == nil else { throw ProfileError("此任务已放弃续传，请继续检查并清理。") }
+        let token = claim(id)
+        let preparation = update({ store, records in
+            guard records.contains(record), try store.load(id: id) == record else {
+                throw ProfileError("恢复任务在确认后已变化，请刷新恢复记录后重试。")
+            }
+            try store.requireCheckpoint(for: record)
+            return records
+        }, onFailure: { _ in self.release(id, token: token) })
+        return TransferRecoveryTicket(record: record, token: token, manager: self, preparation: preparation)
+    }
+
+    func checkpoint(_ ticket: TransferRecoveryTicket, binding localPaths: [String]? = nil,
+                    onReusedBytes: @escaping @Sendable (UInt64) -> Void = { _ in }) async throws -> TransferCheckpoint {
+        try await ticket.ready()
+        let record = ticket.record
+        return try await perform { store in
+            // 等待槽位、统计大小及用户暂停都可能跨越另一次外部修改。
+            guard try store.load(id: record.id) == record else { throw ProfileError("任务在排队期间已变化，请刷新恢复记录。") }
+            let checkpoint = try store.checkpoint(for: record, onReusedBytes: onReusedBytes)
+            if let localPaths { try checkpoint.bindRoots(for: record, localPaths: localPaths) }
+            return checkpoint
+        }
+    }
+
+    func markCleanupStarted(_ ticket: TransferRecoveryTicket) async throws -> RecoverableTransfer {
+        guard owns(ticket) else { throw ProfileError("任务占用已失效，请重新检查。") }
+        let record = ticket.record
+        try await update({ store, records in
+            let marked = try store.markCleanupStarted(record.id, expected: record)
+            return records.map { $0.id == record.id ? marked : $0 }
+        }).value
+        guard let marked = records.first(where: { $0.id == record.id }), marked.cleanupStartedAt != nil else {
+            throw ProfileError("任务已变化，请重新检查。")
+        }
+        var expected = record
+        expected.cleanupStartedAt = marked.cleanupStartedAt
+        guard expected == marked else { throw ProfileError("任务已变化，请重新检查。") }
+        return marked
+    }
+
+    func completeCleanup(_ ticket: TransferRecoveryTicket, marked: RecoverableTransfer) async throws {
+        guard owns(ticket) else { throw ProfileError("任务占用已失效。") }
+        let id = ticket.record.id
+        try await update({ store, records in
+            try store.removeCompletedCleanup(id, expected: marked)
+            return records.filter { $0.id != id }
+        }).value
+    }
+
+    private func claim(_ id: UUID) -> UUID {
+        let token = UUID()
+        leases[id] = token
+        return token
+    }
+
+    private func release(_ id: UUID, token: UUID) {
+        guard leases[id] == token else { return }
+        leases[id] = nil
+    }
+
+    func owns(_ ticket: TransferRecoveryTicket) -> Bool { leases[ticket.record.id] == ticket.token }
+
+    // 清理控制器只在检查操作已经返回后释放，不再触发重复的磁盘写入。
+    func releasePrepared(_ ticket: TransferRecoveryTicket) {
+        release(ticket.record.id, token: ticket.token)
+    }
+
+    func finish(_ ticket: TransferRecoveryTicket, completed: Bool) async {
+        guard owns(ticket) else { return }
+        _ = await ticket.preparation.result
+        guard owns(ticket) else { return }
+        if completed {
+            do { try await remove(ticket.record) }
+            catch { self.error = "文件已传输，但恢复记录未能清理：\(error.localizedDescription)" }
+        }
+        release(ticket.record.id, token: ticket.token)
+    }
+
+    private func remove(_ record: RecoverableTransfer) async throws {
+        try await update({ store, records in
+            try store.remove(record.id, expected: record)
+            return records.filter { $0.id != record.id }
+        }).value
+    }
+
+    func removeRecord(_ record: RecoverableTransfer) async throws {
+        guard leases[record.id] == nil else { throw ProfileError("请先停止此任务，再移除恢复记录。") }
+        guard records.contains(record) else { throw ProfileError("任务已变化，请刷新恢复记录。") }
+        let token = claim(record.id)
+        defer { release(record.id, token: token) }
+        try await remove(record)
+    }
+
+    func orphanedMetadata() async throws -> [RecoveryMetadataCandidate] {
+        try await perform { try $0.orphanedMetadata() }
+    }
+
+    func removeOrphanedMetadata(_ candidates: [RecoveryMetadataCandidate]) async throws {
+        guard candidates.allSatisfy({ leases[$0.id] == nil }) else { throw ProfileError("恢复资料正在使用，请重新检查。") }
+        let claims = candidates.map { ($0.id, claim($0.id)) }
+        defer { for (id, token) in claims { release(id, token: token) } }
+        try await perform { store in
+            for candidate in candidates { try store.removeOrphanedMetadata(expected: candidate) }
+        }
+    }
+}

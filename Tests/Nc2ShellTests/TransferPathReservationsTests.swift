@@ -175,13 +175,4 @@ final class TransferPathReservationsTests: XCTestCase {
             XCTAssertThrowsError(try scopes("/local/a", path, upload: true))
         }
     }
-
-    @MainActor
-    private func eventually(_ condition: () -> Bool) async throws {
-        for _ in 0..<200 {
-            if condition() { return }
-            try await Task.sleep(nanoseconds: 1_000_000)
-        }
-        throw NSError(domain: "PathReservationsTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "等待预约变更通知超时"])
-    }
 }

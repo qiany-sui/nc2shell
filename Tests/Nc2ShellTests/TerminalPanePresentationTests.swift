@@ -14,19 +14,19 @@ final class TerminalPanePresentationTests: XCTestCase {
         let secondTitle = SplitPaneTitle(destination: second.profile.destination, files: second.files, selected: true, activate: {})
 
         first.terminal.feed(text: "\u{1b}]7;file://unverified.test/remote/unverified\u{7}")
-        second.terminal.feed(text: "\u{1b}]7;file://\(second.directoryToken)/remote/Release%20Notes\u{7}")
+        second.terminal.feed(text: "\u{1b}]7;file://\(second.follower.directoryToken)/remote/Release%20Notes\u{7}")
         XCTAssertNil(firstTitle.reportedDirectory)
         XCTAssertEqual(secondTitle.reportedDirectory?.name, "Release Notes")
         XCTAssertEqual(secondTitle.reportedDirectory?.path, "/remote/Release Notes")
 
-        first.terminal.feed(text: "\u{1b}]7;file://\(first.directoryToken)/var/logs\u{7}")
+        first.terminal.feed(text: "\u{1b}]7;file://\(first.follower.directoryToken)/var/logs\u{7}")
         XCTAssertEqual(firstTitle.reportedDirectory?.name, "logs")
         XCTAssertEqual(secondTitle.reportedDirectory?.name, "Release Notes")
 
         second.files.suspendFollowing(reason: "测试环境暂无法确认")
         XCTAssertEqual(firstTitle.reportedDirectory?.name, "logs")
         XCTAssertNil(secondTitle.reportedDirectory)
-        first.terminal.feed(text: "\u{1b}]7;file://\(first.directoryToken)/\u{7}")
+        first.terminal.feed(text: "\u{1b}]7;file://\(first.follower.directoryToken)/\u{7}")
         XCTAssertEqual(firstTitle.reportedDirectory?.name, "/")
     }
 
@@ -117,11 +117,11 @@ final class TerminalPanePresentationTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("nc2-pane-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
-        return AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+        return makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                         settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                        sessionFactory: { profile in
+                        sessionFactory: { profile, environment in
             TerminalSession(profile: profile, askpassExecutable: root.appendingPathComponent("missing-test-askpass"),
-                            directoryBookmarks: self.makeTestDirectoryBookmarks(), argumentBuilder: argumentBuilder)
+                            environment: environment, argumentBuilder: argumentBuilder)
         })
     }
 

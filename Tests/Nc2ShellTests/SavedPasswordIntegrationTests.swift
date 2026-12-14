@@ -4,23 +4,6 @@ import Nc2ShellCore
 @testable import Nc2Shell
 
 final class SavedPasswordIntegrationTests: XCTestCase {
-    private struct Fixture: Decodable {
-        let port: Int
-        let knownHosts: String
-        let wrongKnownHosts: String
-        let password: String
-        let directory: String
-        let encryptedKey: String
-        let keyPassphrase: String
-    }
-
-    private func fixture() throws -> Fixture {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else {
-            throw XCTSkip("通过 integration-smoke.py 启用隔离 SSH 与随机钥匙串验证")
-        }
-        return try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-    }
-
     private var executable: URL {
         if let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_ASKPASS_EXECUTABLE"] {
             return URL(fileURLWithPath: path).resolvingSymlinksInPath()
@@ -29,8 +12,8 @@ final class SavedPasswordIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    private func session(_ fixture: Fixture, profile: ConnectionProfile, hostFile: String? = nil, strict: String = "yes", credentials: ConnectionCredentials = KeychainCredentials()) -> TerminalSession {
-        TerminalSession(profile: profile, askpassExecutable: executable, credentials: credentials, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, controlPath in
+    private func session(_ fixture: LoopbackFixture, profile: ConnectionProfile, hostFile: String? = nil, strict: String = "yes", credentials: ConnectionCredentials = KeychainCredentials(), environment: SessionEnvironment? = nil) -> TerminalSession {
+        TerminalSession(profile: profile, askpassExecutable: executable, environment: environment ?? makeTestEnvironment(credentials: credentials)) { profile, controlPath in
             ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(hostFile ?? fixture.knownHosts)",
              "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=\(strict)",
              "-o", "IdentityAgent=none", "-o", "PubkeyAuthentication=no"] + (try SSHCommand.arguments(profile: profile, controlPath: controlPath))
@@ -38,12 +21,12 @@ final class SavedPasswordIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    private func temporaryPasswordModel(_ fixture: Fixture, root: URL) -> AppModel {
+    private func temporaryPasswordModel(_ fixture: LoopbackFixture, root: URL) -> AppModel {
         let credentials = NoKeychainCredentials()
-        return AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+        return makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                         settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
                         credentials: credentials,
-                        sessionFactory: { self.session(fixture, profile: $0, credentials: credentials) })
+                        sessionFactory: { self.session(fixture, profile: $0, environment: $1) })
     }
 
     @MainActor
@@ -81,7 +64,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         try await assertPasswordPromptLimit(7, for: existing)
         unrelated.start()
         try await assertPasswordPromptLimit(1, for: unrelated)
-        model.focus(existing.id, requestResponder: false)
+        model.workspace.focus(existing.id, requestResponder: false)
         let split = try XCTUnwrap(model.split())
         try await assertPasswordPromptLimit(7, for: split)
     }
@@ -111,12 +94,12 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     private func configurationOnlyModel(root: URL, credentials: ConnectionCredentials) -> AppModel {
-        AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+        makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                  settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                 credentials: credentials, sessionFactory: { profile in
+                 credentials: credentials, sessionFactory: { profile, environment in
             // -G 输出实际生效的 SSH 参数后退出。此处只需要一个有签名的文件来初始化 broker。
             TerminalSession(profile: profile, askpassExecutable: URL(fileURLWithPath: "/usr/bin/ssh"),
-                            credentials: credentials, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, _ in
+                            environment: environment) { profile, _ in
                 ["-G", "-F", "/dev/null", "-o", "NumberOfPasswordPrompts=7", "--", profile.destination]
             }
         })
@@ -133,15 +116,15 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testExistingRememberedPasswordSessionCanReconnectManuallyAfterSwitchingToSSHDefaults() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("ssh-defaults-reconnect-\(UUID())")
         let credentials = KeychainCredentials()
         let profile = ConnectionProfile(name: "SSH defaults reconnect", host: "127.0.0.1", port: fixture.port,
                                         username: "password-test", rememberPassword: true)
         defer { try? credentials.setPassword(nil, for: profile) }
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             credentials: credentials, sessionFactory: { self.session(fixture, profile: $0) })
+                             credentials: credentials, sessionFactory: { self.session(fixture, profile: $0, environment: $1) })
         defer { model.sessions.forEach { $0.disconnect() } }
         model.save(profile, password: fixture.password)
         XCTAssertNil(model.errorMessage)
@@ -163,7 +146,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testEditorPasswordLogsInReconnectsAndSplitsWithoutPersistence() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("temporary-password-\(UUID())")
         let model = temporaryPasswordModel(fixture, root: root)
         var profile = ConnectionProfile(name: "Temporary", host: "127.0.0.1", port: fixture.port, username: "password-test")
@@ -205,7 +188,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testTemporaryPasswordIsClearedAfterAccountChangeOrDeletion() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("temporary-account-\(UUID())")
         let model = temporaryPasswordModel(fixture, root: root)
         let profile = ConnectionProfile(name: "Temporary", host: "127.0.0.1", port: fixture.port, username: "password-test")
@@ -238,36 +221,39 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testExistingTemporaryPasswordSessionReconnectsWithNewRememberedPassword() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("remembered-reconnect-\(UUID())")
         let credentials = KeychainCredentials()
         var profile = ConnectionProfile(name: "Remembered reconnect", host: "127.0.0.1", port: fixture.port, username: "password-test")
         defer { try? credentials.setPassword(nil, for: profile) }
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             credentials: credentials, sessionFactory: { self.session(fixture, profile: $0) })
+                             credentials: credentials, sessionFactory: { self.session(fixture, profile: $0, environment: $1) })
         defer { model.sessions.forEach { $0.disconnect() } }
         model.save(profile, password: "wrong-\(UUID())")
         let existing = model.connect(profile)
         try await eventually { existing.state == .failed && !existing.isRunning }
         profile.rememberPassword = true
-        model.save(profile, password: fixture.password)
+        model.save(profile, password: "superseded-\(UUID())")
         XCTAssertNil(model.errorMessage)
+        // 模拟保存后在应用外更新钥匙串，旧标签也必须在实际提示时取值。
+        try credentials.setPassword(fixture.password, for: profile)
         existing.start()
-        try await eventually { existing.state == .connected }
+        try await eventually { existing.state == .connected || existing.state == .failed }
+        XCTAssertEqual(existing.state, .connected)
         XCTAssertFalse(output(existing).contains(fixture.password))
     }
 
     @MainActor
     func testSwitchingPasswordStorageDoesNotReviveOldTemporaryPassword() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("password-storage-\(UUID())")
         let credentials = KeychainCredentials()
         var profile = ConnectionProfile(name: "Storage switch", host: "127.0.0.1", port: fixture.port, username: "password-test")
         defer { try? credentials.setPassword(nil, for: profile) }
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             credentials: credentials, sessionFactory: { self.session(fixture, profile: $0) })
+                             credentials: credentials, sessionFactory: { self.session(fixture, profile: $0, environment: $1) })
         defer { model.sessions.forEach { $0.disconnect() } }
         model.save(profile, password: fixture.password)
         profile.rememberPassword = true
@@ -296,7 +282,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testFailedSaveKeepsPreviousTemporaryPasswordAndWrongPasswordCanUseManualRecovery() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("temporary-save-\(UUID())")
         let model = temporaryPasswordModel(fixture, root: root)
         let profile = ConnectionProfile(name: "Temporary", host: "127.0.0.1", port: fixture.port, username: "password-test")
@@ -333,7 +319,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testAutomaticReconnectUsesSavedPasswordOnlyOnceAndStopsAfterRejection() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let profile = ConnectionProfile(name: "Nc2Shell isolated reconnect password", host: "127.0.0.1", port: fixture.port, username: "password-test", rememberPassword: true, autoReconnect: true)
         let credentials = CountingKeychainCredentials()
         defer { try? credentials.setPassword(nil, for: profile) }
@@ -358,15 +344,12 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testAutomaticReconnectRefusesPrivateKeyPassphraseWithoutWaitingForInput() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let profile = ConnectionProfile(name: "Nc2Shell isolated reconnect passphrase", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.encryptedKey, rememberPassword: true, autoReconnect: true)
         let credentials = CountingKeychainCredentials()
         try credentials.setPassword(fixture.password, for: profile)
         defer { try? credentials.setPassword(nil, for: profile) }
-        let session = TerminalSession(profile: profile, askpassExecutable: executable, credentials: credentials, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, controlPath in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: controlPath))
-        }
+        let session = TerminalSession(profile: profile, askpassExecutable: executable, environment: makeTestEnvironment(credentials: credentials), argumentBuilder: fixture.arguments)
         defer { session.disconnect() }
         session.start()
         try await eventually { self.output(session).contains("Enter passphrase for key") }
@@ -384,7 +367,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testSavedPasswordWaitsForKeychainAuthorizationBeyondFifteenSeconds() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let profile = ConnectionProfile(name: "Nc2Shell isolated slow keychain", host: "127.0.0.1", port: fixture.port, username: "password-test", rememberPassword: true)
         let keychain = KeychainCredentials()
         try keychain.setPassword(fixture.password, for: profile)
@@ -401,7 +384,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testDisconnectReleasesHelperWhileKeychainAuthorizationIsPending() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let profile = ConnectionProfile(name: "Nc2Shell isolated cancelled keychain", host: "127.0.0.1", port: fixture.port, username: "password-test", rememberPassword: true)
         let keychain = KeychainCredentials()
         try keychain.setPassword(fixture.password, for: profile)
@@ -412,7 +395,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         defer { gate.signal(); session.disconnect() }
         session.start()
         try await eventually { credentials.started }
-        let sshPID = try XCTUnwrap(session.process?.shellPid)
+        let sshPID = try XCTUnwrap(session.runtime.process?.shellPid)
         // 仅查询本测试 SSH 的直属子进程，确认解除的是实际等待中的 askpass。
         let query = Process(), pipe = Pipe()
         query.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
@@ -432,7 +415,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testRememberedPasswordUsesKeychainAndReconnectsWithoutTerminalInput() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let profile = ConnectionProfile(name: "Nc2Shell isolated password test", host: "127.0.0.1", port: fixture.port, username: "password-test", rememberPassword: true)
         let credentials = KeychainCredentials()
         defer { try? credentials.setPassword(nil, for: profile) }
@@ -453,7 +436,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testWrongSavedPasswordStopsAndManualAuthenticationCanRecover() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let profile = ConnectionProfile(name: "Nc2Shell isolated wrong password", host: "127.0.0.1", port: fixture.port, username: "password-attempt-test", rememberPassword: true)
         let credentials = KeychainCredentials()
         defer { try? credentials.setPassword(nil, for: profile) }
@@ -479,7 +462,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testRememberedPasswordNeverAnswersLookalikeInteractiveChallenge() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let profile = ConnectionProfile(name: "Nc2Shell isolated challenge", host: "127.0.0.1", port: fixture.port, username: "challenge-test", rememberPassword: true, autoReconnect: true)
         let credentials = CountingKeychainCredentials()
         defer { try? credentials.setPassword(nil, for: profile) }
@@ -511,15 +494,12 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testRememberedAccountPasswordDoesNotAnswerEncryptedPrivateKeyPrompt() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let profile = ConnectionProfile(name: "Nc2Shell isolated key passphrase", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.encryptedKey, rememberPassword: true)
         let credentials = KeychainCredentials()
         defer { try? credentials.setPassword(nil, for: profile) }
         try credentials.setPassword(fixture.password, for: profile)
-        let session = TerminalSession(profile: profile, askpassExecutable: executable, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, controlPath in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: controlPath))
-        }
+        let session = TerminalSession(profile: profile, askpassExecutable: executable, environment: makeTestEnvironment(), argumentBuilder: fixture.arguments)
         session.start()
         defer { session.disconnect() }
         try await eventually { self.output(session).contains("Enter passphrase for key") }
@@ -532,7 +512,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
 
     @MainActor
     func testRememberedModePreservesUnknownHostConfirmationAndRejectsChangedKey() async throws {
-        let fixture = try fixture()
+        let fixture = try loopbackFixture()
         let profile = ConnectionProfile(name: "Nc2Shell isolated host confirmation", host: "127.0.0.1", port: fixture.port, username: "password-test", rememberPassword: true)
         let credentials = KeychainCredentials()
         defer { try? credentials.setPassword(nil, for: profile) }
@@ -561,7 +541,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let credentials = RejectReadCredentials()
         let profile = ConnectionProfile(name: "Test", host: "host", username: "nc", rememberPassword: true)
-        let broker = try SSHPasswordBroker(directory: root, profile: profile, executable: executable, credentials: credentials)
+        let broker = try SSHPasswordBroker(directory: root, profile: profile, executable: executable, source: .keychain(credentials))
         broker.start(sshPID: getpid())
         defer { broker.stop() }
         let process = Process(), output = Pipe()
@@ -580,20 +560,6 @@ final class SavedPasswordIntegrationTests: XCTestCase {
     private func output(_ session: TerminalSession) -> String {
         String(decoding: session.terminal.getTerminal().getBufferAsData(), as: UTF8.self).replacingOccurrences(of: "\0", with: "")
     }
-
-    @MainActor
-    private func eventually(timeout: TimeInterval = 15, _ predicate: () -> Bool) async throws {
-        for _ in 0..<Int(timeout * 10) {
-            if predicate() { return }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        throw ProfileError("等待隔离密码认证结果超时")
-    }
-}
-
-private struct NoKeychainCredentials: ConnectionCredentials {
-    func password(for profile: ConnectionProfile) throws -> String? { throw ProfileError("临时密码不应读取钥匙串") }
-    func setPassword(_ password: String?, for profile: ConnectionProfile) throws { throw ProfileError("临时密码不应写入钥匙串") }
 }
 
 private final class InMemorySavedPasswordCredentials: ConnectionCredentials {

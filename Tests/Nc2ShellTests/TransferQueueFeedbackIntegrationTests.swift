@@ -6,27 +6,8 @@ import Nc2ShellCore
 
 final class TransferQueueFeedbackIntegrationTests: XCTestCase {
     @MainActor
-    private func connected(present: @escaping TransferConflictPrompt.Presenter = { _, _, reply in reply(.skip, false); return {} }) async throws -> (TerminalSession, RemoteFilesModel, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "传输反馈测试", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, control in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: control))
-        }
-        session.start()
-        try await eventually { session.state == .connected }
-        let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("queue-feedback-\(UUID())")
-        for name in ["remote", "local", "download"] { try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true) }
-        let model = RemoteFilesModel(conflictPresenter: present)
-        model.connect(profile: profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.appendingPathComponent("remote").path)
-        try await eventually { model.canTransfer }
-        return (session, model, root)
-    }
-
-    @MainActor
     func testCompactTransferBadgeTracksOtherUnfinishedTasksAfterQueuedCancellation() async throws {
-        let (session, model, root) = try await connected()
+        let (session, model, root) = try await connectedQueue(serial: true)
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("local/source")
         try Data([1]).write(to: source)
@@ -59,7 +40,7 @@ final class TransferQueueFeedbackIntegrationTests: XCTestCase {
     @MainActor
     func testMixedUploadEstimateWaitAndSkipFinishWithActualBytesThenDownloadEstimatesDirectories() async throws {
         var reply: TransferConflictPrompt.Reply?
-        let (session, model, root) = try await connected { _, _, respond in reply = respond; return {} }
+        let (session, model, root) = try await connectedQueue(serial: true) { _, _, respond in reply = respond; return {} }
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let folder = root.appendingPathComponent("local/目录"), file = root.appendingPathComponent("local/skip.txt")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -72,6 +53,7 @@ final class TransferQueueFeedbackIntegrationTests: XCTestCase {
         try await eventually { reply != nil }
         XCTAssertEqual(upload.estimatedTotalBytes, 8)
         XCTAssertTrue(upload.isWaitingForConflict)
+        XCTAssertEqual(upload.position, .init(name: "skip.txt", index: 2, count: 2))
         XCTAssertNil(upload.remainingTime())
         try XCTUnwrap(reply)(.skip, false)
         try await eventually { model.canTransfer }
@@ -82,14 +64,17 @@ final class TransferQueueFeedbackIntegrationTests: XCTestCase {
         try await eventually { model.canTransfer }
         let download = try XCTUnwrap(model.transferItems.last)
         XCTAssertEqual(download.estimatedTotalBytes, 8)
+        XCTAssertEqual(download.position?.index, 2)
+        XCTAssertEqual(download.position?.count, 2)
+        XCTAssertEqual(download.position?.name, model.files.last?.name)
         XCTAssertEqual(download.bytes, 8)
         XCTAssertEqual(download.state, .completed)
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("download/目录/nested")), Data([1, 2, 3, 4, 5]))
     }
 
     @MainActor
-    func testClearRemovesOnlySuccessAndRetryReestimatesMissingSource() async throws {
-        let (session, model, root) = try await connected()
+    func testClearRemovesOnlySuccessAndRecoveryReestimatesMissingSource() async throws {
+        let (session, model, root) = try await connectedQueue(serial: true)
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let good = root.appendingPathComponent("local/good"), missing = root.appendingPathComponent("local/missing")
         try Data([1]).write(to: good)
@@ -110,9 +95,9 @@ final class TransferQueueFeedbackIntegrationTests: XCTestCase {
         model.clearCompletedTransfers()
         XCTAssertEqual(model.transferItems.map(\.id), [failed.id, paused.id, queued.id, cancelled.id])
         XCTAssertEqual(model.transferItems.map(\.state), [.failed, .paused, .queued, .cancelled])
-        XCTAssertTrue(model.canRetry(failed))
+        XCTAssertTrue(model.canRecover(failed))
         try Data([1, 2, 3, 4]).write(to: missing)
-        model.retryTransfer(failed.id)
+        model.recoverTransfer(failed.recoveryID)
         model.cancelQueuedTransfer(paused.id)
         try await eventually { model.canTransfer }
         let retried = try XCTUnwrap(model.transferItems.last)
@@ -130,7 +115,7 @@ final class TransferQueueFeedbackIntegrationTests: XCTestCase {
         let waiting = try XCTUnwrap(model.transferItems.last)
         model.clearFinishedTransfers()
         XCTAssertEqual(model.transferItems.map(\.id), [continuing.id, waiting.id])
-        XCTAssertFalse(model.canRetry(failed))
+        XCTAssertFalse(model.canRecover(failed))
         model.resumeTransfer(continuing.id)
         try await eventually { model.canTransfer }
         XCTAssertTrue(model.transferItems.allSatisfy { $0.state == .completed })
@@ -141,7 +126,7 @@ final class TransferQueueFeedbackIntegrationTests: XCTestCase {
 
     @MainActor
     func testClearingInsideFinderCallbackKeepsLaterRequestsAndExactlyOnceCompletions() async throws {
-        let (session, model, root) = try await connected()
+        let (session, model, root) = try await connectedQueue(serial: true)
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         for name in ["a", "b"] { try Data([1, 2]).write(to: root.appendingPathComponent("remote/" + name)) }
         model.refresh(); try await eventually { model.canTransfer }
@@ -165,7 +150,7 @@ final class TransferQueueFeedbackIntegrationTests: XCTestCase {
 
     @MainActor
     func testDisconnectWhileStatisticsPausedCannotPublishIntoReconnectedQueue() async throws {
-        let (session, model, root) = try await connected()
+        let (session, model, root) = try await connectedQueue(serial: true)
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("local/source")
         try Data([1, 2, 3]).write(to: source)
@@ -185,15 +170,5 @@ final class TransferQueueFeedbackIntegrationTests: XCTestCase {
         XCTAssertEqual(model.transferItems.last?.state, .completed)
         model.clearCompletedTransfers()
         XCTAssertEqual(model.transferItems.map(\.id), [old.id])
-    }
-
-    @MainActor
-    private func eventually(_ condition: () -> Bool) async throws {
-        for _ in 0..<150 {
-            if condition() { return }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        XCTFail("等待传输反馈条件超时")
-        throw NSError(domain: "Nc2Shell.TransferFeedback", code: 1)
     }
 }

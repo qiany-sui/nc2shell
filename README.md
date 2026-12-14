@@ -6,7 +6,7 @@
 
 界面使用 SwiftUI + AppKit，终端基于 SwiftTerm 1.18.0，SSH 使用系统 `/usr/bin/ssh`。文件传输通过已认证的 SSH 连接使用 SFTP，不需要再次登录。
 
-当前代码版本：**0.12.28 / build 47**。运行要求 **macOS 14 或更新版本**，目前交付和验证以 **Apple Silicon** 为准。应用采用本机 ad-hoc 签名，尚未经过 Apple 公证；项目采用 [MIT 许可证](LICENSE)。
+运行要求 **macOS 14 或更新版本**，交付和验证以 **Apple Silicon** 为准。应用采用本机 ad-hoc 签名，尚未经过 Apple 公证。项目采用 [MIT 许可证](LICENSE)。
 
 ## 功能
 
@@ -39,7 +39,7 @@
 bash scripts/build-app.sh
 ```
 
-脚本会构建 release 二进制、打包图标和依赖资源，并执行本机 ad-hoc 签名与签名校验。完成后的应用位于：
+脚本会构建 release 二进制、打包图标和依赖资源，并执行本机 ad-hoc 签名与签名校验。版本号和构建号由 [打包脚本](scripts/build-app.sh) 写入应用 Bundle，窗口从 Bundle 读取版本号。构建完成后可以在下列位置找到应用。
 
 ```text
 dist/Nc2Shell.app
@@ -69,7 +69,7 @@ open dist/Nc2Shell.app
 
 例如，可以用 `server.example` 和 `user` 理解主机、用户名字段；它们只是示例，并非可用的服务器配置。
 
-“保存”只保存配置。随后点击连接条目旁的三角按钮，或选择条目后按 `⌘Return` 建立会话。首次连接时需要确认主机指纹；遇到口令或其他认证提示，可直接在终端中操作。认证成功后才会显示已连接状态。
+“保存”只保存配置，“保存并连接”会在保存成功后新建会话。侧栏单击选中，双击连接，也可以点击三角按钮或选中后按 `⌘Return`。同一配置正在连接或重连时，重复操作不会新开标签。首次连接时需要确认主机指纹。遇到口令或其他认证提示，可直接在终端中操作。认证成功后才会显示已连接状态。
 
 密码自动填入仅尝试标准密码认证一次。需要多因素认证或希望自行输入时，可在终端工具栏菜单中选择“手动认证重新连接”。更换主机、端口或用户名后，需要重新提供对应账户的密码。
 
@@ -99,6 +99,10 @@ open dist/Nc2Shell.app
 连接编辑窗口中可开启“异常断开后自动重连一次”，默认关闭。它仅适用于已认证会话的特定异常退出，等待 3 秒后尝试一次；不重放命令、不自动续传，也不重新启动会话日志。
 
 传输中断后，在“传输管理与待恢复任务”中查看恢复记录，连接原服务器，再手动点击“续传”。续传前会校验来源和已有内容；发现变化或无法确认安全状态时会停止。应用重启不会自动连接服务器或开始传输。
+
+一次任务可以有多次执行记录。续传成功后，先前的失败记录仍会保留在历史中，待处理数量会相应减少。清空已结束历史不会移除待恢复任务。
+
+新任务登记时先创建空检查点，再在 `task.json` 中写入 `requiresCheckpoint` 标记。若检查点丢失，续传会停止并保留现有文件。旧的普通任务缺少标记时仍兼容首次执行前没有检查点的情况，旧的属性任务仍需原检查点。旧版应用会忽略新标记，无法提供同样的丢失保护。请使用当前版本继续处理新任务。
 
 “移除记录”仅移除恢复任务描述，不删除文件或检查点。需要清理半成品时，使用“检查并清理…”查看预览后确认；不要仅凭文件名前缀手动批量删除暂存文件。
 
@@ -159,9 +163,11 @@ open dist/Nc2Shell.app
 bash scripts/swift.sh test
 ```
 
+[SwiftPM 包装脚本](scripts/swift.sh) 把缓存和配置目录限定在项目的 `.build/`，默认保留 SwiftPM 沙箱。如果外层执行环境不允许启动嵌套的 `sandbox-exec`，优先在本机终端运行。确有需要时，可在单次离线测试命令末尾加 `--disable-sandbox`。
+
 没有隔离 SSH 夹具或可选 Shell 工具时，相应集成测试会明确跳过，不能将跳过项记为通过。
 
-打包回归测试在临时目录运行实际打包脚本，替代 Swift 编译阶段，验证项目和第三方许可证进入应用包，并使用本机 `codesign` 完成签名检查：
+打包回归测试在临时目录运行实际打包脚本，替代 Swift 编译阶段，核对 Bundle 版本格式、项目和第三方许可证，并使用本机 `codesign` 完成签名检查。
 
 ```bash
 python3 scripts/test-build-app.py
@@ -187,18 +193,20 @@ NC2SHELL_TEST_ASKPASS_EXECUTABLE="$PWD/dist/Nc2Shell.app/Contents/MacOS/Nc2Shell
 
 可在命令末尾追加 `--filter 'SessionTests|RemoteDirectoryBookmarkTests'` 来选择用例。Fish/tmux 测试还需要通过 `NC2SHELL_TEST_FISH`、`NC2SHELL_TEST_TMUX` 指定可执行文件；使用独立 terminfo 时设置 `NC2SHELL_TEST_TERMINFO`。这些可选工具及本机验证记录不随源码发布，未提供时相关用例会跳过。
 
-测试创建会话时显式注入隔离的临时目录收藏，避免读取本机真实收藏。不要给整个回环服务额外套用会阻止进程观察或改变特殊权限位的沙箱，否则可能改变被测行为。
+测试使用 [TestEnvironment](Tests/Nc2ShellTests/TestEnvironment.swift) 注入临时收藏、设置、恢复目录和隔离凭据。真实回环测试通过 [LoopbackFixture](Tests/Nc2ShellTests/LoopbackFixture.swift) 共用连接参数和等待条件。不要给整个回环服务额外套用会阻止进程观察或改变特殊权限位的沙箱，否则可能改变被测行为。
 
 ### 主要目录
 
 | 目录 | 用途 |
 | --- | --- |
-| `Sources/Nc2Shell/` | 应用界面、终端会话、文件面板和传输生命周期 |
-| `Sources/Nc2ShellCore/` | 连接、SSH 参数、Shell 集成、SFTP、存储和恢复逻辑 |
+| [Nc2Shell](Sources/Nc2Shell/) | `Application` 组装依赖和管理生命周期。`Workspace`、`Connections`、`Terminal`、`Files`、`Transfers`、`Settings` 分别维护对应界面及状态 |
+| [Nc2ShellCore](Sources/Nc2ShellCore/) | `Connections`、`Settings` 管理账户和配置。`SSH`、`Shell`、`SFTP` 提供连接与远端操作。`Transfers` 执行传输，`Recovery` 负责恢复存储与校验 |
 | `Sources/Nc2ShellAuthSupport/` | askpass 身份校验所需的系统认证支持 |
 | `Tests/` | 核心逻辑及会话、窗口、SSH/SFTP 集成测试 |
 | `scripts/` | SwiftPM 包装、应用打包和回环测试服务 |
 | `Assets/` | 应用图标源图及 ICNS |
+
+普通上传、下载与 Finder 拖出共用 [传输调度器](Sources/Nc2Shell/Transfers/TransferScheduler.swift)。调度器在文件操作开始前确认任务登记和路径预约。Core 的 [SFTPClient](Sources/Nc2ShellCore/SFTP/SFTPClient.swift) 将不同的上传下载入口交给同一套 [传输引擎](Sources/Nc2ShellCore/Transfers/TransferEngine.swift)，统一执行冲突选择、暂存校验和安装。任务中断后，[恢复管理器](Sources/Nc2Shell/Transfers/TransferRecoveryManager.swift) 负责重新核对原记录，等待用户手动续传。
 
 `.build/`、`dist/` 和 `work/` 是本机构建、运行或验证产物，不纳入 Git。提交问题或改动时，请先移除日志、截图和样例中的服务器地址、账户、凭据及私人路径。
 

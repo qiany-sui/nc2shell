@@ -2,6 +2,7 @@
 """在隔离目录执行打包脚本，检查独立应用携带的许可证。"""
 
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -12,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class BuildAppTests(unittest.TestCase):
-    def test_bundle_includes_project_and_dependency_licenses(self):
+    def test_signed_bundle_includes_version_and_licenses(self):
         with tempfile.TemporaryDirectory(prefix="nc2shell-package-test-") as temporary:
             root = Path(temporary)
             for directory in ("scripts", "Assets", ".build/release", ".build/checkouts/SwiftTerm"):
@@ -31,7 +32,11 @@ class BuildAppTests(unittest.TestCase):
             result = subprocess.run(["bash", "scripts/build-app.sh"], cwd=root,
                                     capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
-            resources = root / "dist/Nc2Shell.app/Contents/Resources"
+            contents = root / "dist/Nc2Shell.app/Contents"
+            info = plistlib.loads((contents / "Info.plist").read_bytes())
+            self.assertRegex(info["CFBundleShortVersionString"], r"^[0-9]+\.[0-9]+\.[0-9]+$")
+            self.assertRegex(info["CFBundleVersion"], r"^[0-9]+$")
+            resources = contents / "Resources"
             self.assertTrue((resources / "LICENSE").is_file(), "应用包缺少本项目 MIT 许可证")
             self.assertEqual((resources / "LICENSE").read_bytes(), (ROOT / "LICENSE").read_bytes())
             self.assertEqual((resources / "ThirdParty/SwiftTerm-LICENSE.txt").read_bytes(), dependency_license)

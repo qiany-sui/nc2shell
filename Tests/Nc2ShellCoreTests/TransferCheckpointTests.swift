@@ -34,6 +34,34 @@ final class TransferCheckpointTests: XCTestCase {
         }
     }
 
+    func testReplacedTransferFileDoesNotBlockOnFIFOAfterMetadataCheck() throws {
+        let transport = SFTPTransport(arguments: [], bandwidthLimiter: nil, requestWindow: 1)
+        let storage = TransferStorage(remoteFS: .init(transport: transport))
+        let url = try checkpointURL()
+        try Data("regular".utf8).write(to: url)
+        XCTAssertNotNil(try storage.metadata(url.path, remote: false))
+        try FileManager.default.removeItem(at: url)
+        guard mkfifo(url.path, 0o600) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+
+        for writing in [false, true] {
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                defer { done.signal() }
+                do {
+                    let handle = try storage.open(url.path, remote: false, writing: writing)
+                    try? storage.close(handle)
+                    XCTFail("替换后的 FIFO 不能作为普通传输文件")
+                } catch {}
+            }
+            if done.wait(timeout: .now() + 1) == .timedOut {
+                XCTFail("检查后的路径可能已变化，打开时不应等待另一端")
+                let peer = open(url.path, (writing ? O_RDONLY : O_WRONLY) | O_NONBLOCK)
+                defer { if peer >= 0 { close(peer) } }
+                XCTAssertEqual(done.wait(timeout: .now() + 1), .success)
+            }
+        }
+    }
+
     func testCheckpointReadsValidRegularFileAndPreservesMalformedData() throws {
         let url = try checkpointURL()
         try Data(#"{"version":1,"records":{},"roots":{}}"#.utf8).write(to: url)
@@ -43,6 +71,15 @@ final class TransferCheckpointTests: XCTestCase {
         try malformed.write(to: url)
         XCTAssertThrowsError(try TransferCheckpoint(fileURL: url))
         XCTAssertEqual(try Data(contentsOf: url), malformed)
+    }
+
+    func testMissingCheckpointAfterInitialReadCannotRestartAsEmpty() throws {
+        let url = try checkpointURL()
+        try Data(#"{"version":1,"records":{},"roots":{}}"#.utf8).write(to: url)
+        let checkpoint = try TransferCheckpoint(fileURL: url)
+        try FileManager.default.removeItem(at: url)
+        XCTAssertThrowsError(try checkpoint.begin())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
     func testCheckpointDoesNotFollowSymbolicLinkToValidFile() throws {

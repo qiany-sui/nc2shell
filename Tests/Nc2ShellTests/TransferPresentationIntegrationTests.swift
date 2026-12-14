@@ -6,15 +6,12 @@ import Nc2ShellCore
 final class TransferPresentationIntegrationTests: XCTestCase {
     @MainActor
     func testNestedQueueChangesUpdateGroupsAndClearingSuccessKeepsFailures() async throws {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        let fixture = try loopbackFixture()
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("presentation-\(UUID())")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("remote"), withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let app = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: .init(fileURL: root.appendingPathComponent("settings.json"))) { profile in
-            TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, socket in
-                ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: socket))
-            }
+        let app = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: .init(fileURL: root.appendingPathComponent("settings.json"))) { profile, environment in
+            TerminalSession(profile: profile, environment: environment, argumentBuilder: fixture.arguments)
         }
         let presentation = TransferQueuePresentation(model: app)
         let session = app.connect(.init(name: "UI", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key))
@@ -50,13 +47,5 @@ final class TransferPresentationIntegrationTests: XCTestCase {
         try await eventually { !session.isRunning }
         app.closeWorkspace(try XCTUnwrap(app.selectedWorkspace))
         XCTAssertTrue(presentation.entries.isEmpty)
-    }
-
-    @MainActor private func eventually(_ condition: () -> Bool) async throws {
-        for _ in 0..<200 {
-            if condition() { return }
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        XCTFail("等待传输状态超时")
     }
 }

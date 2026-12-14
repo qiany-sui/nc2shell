@@ -4,27 +4,6 @@ import Darwin
 @testable import Nc2Shell
 
 final class TransferMetadataIntegrationTests: XCTestCase {
-    @MainActor
-    private func connected() async throws -> (TerminalSession, SFTPClient, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "传输属性测试", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, control in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: control))
-        }
-        session.start(); try await wait { session.state == .connected }
-        let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("metadata-\(UUID())")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        return (session, try SFTPClient(profile: profile, controlPath: XCTUnwrap(session.controlPath)), root)
-    }
-
-    @MainActor
-    private func wait(_ condition: () -> Bool) async throws {
-        for _ in 0..<300 { if condition() { return }; try await Task.sleep(nanoseconds: 50_000_000) }
-        XCTFail("等待属性测试条件超时"); throw SFTPError.message("测试超时")
-    }
-
     private func write(_ root: URL, _ name: String, _ data: Data = Data([1, 2, 3])) throws -> URL {
         let url = root.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -51,7 +30,7 @@ final class TransferMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testBothDirectionsPreserveNestedAttributesAfterContentAndStripSpecialBits() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let file = try write(root, "source/子目录/中文.txt")
         let source = root.appendingPathComponent("source")
@@ -75,7 +54,7 @@ final class TransferMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testSelectedAttributesAreIndependentAndCompletedRootCanBeReused() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source.txt")
         try attributes(source, mode: 0o751, time: 1_700_000_123)
@@ -97,7 +76,7 @@ final class TransferMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testMergePreservesExistingDirectoryAndSkippedItemAttributes() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source/skip").deletingLastPathComponent()
         _ = try write(source, "new")
@@ -123,7 +102,7 @@ final class TransferMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testAttributeFailurePreservesInstalledTreeAndRestartOnlyCompletesAttributes() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source/a").deletingLastPathComponent()
         _ = try write(source, "b", Data([4, 5]))
@@ -160,7 +139,7 @@ final class TransferMetadataIntegrationTests: XCTestCase {
     @MainActor
     func testPartialAttributeWriteAndLostReplyAreVerifiedBeforeRetry() async throws {
         for failure in ["partialName", "delayName", "ignoreName"] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = try write(root, "source")
             try attributes(source, mode: 0o750, time: 1_700_000_123)
@@ -169,7 +148,7 @@ final class TransferMetadataIntegrationTests: XCTestCase {
             try policy(root, [failure: "target"])
             let transfer = Task { try await client.upload(local: source, remote: target.path, resolveConflict: { _ in .cancel }, checkpoint: cp) }
             if failure == "delayName" {
-                try await wait { (try? self.stat(target).st_mtimespec.tv_sec) == 1_700_000_123 }
+                try await eventually { (try? self.stat(target).st_mtimespec.tv_sec) == 1_700_000_123 }
                 client.cancel()
             }
             do { _ = try await transfer.value; XCTFail("属性未确认不能成功") }
@@ -190,7 +169,7 @@ final class TransferMetadataIntegrationTests: XCTestCase {
     @MainActor
     func testChangedCompletedContentAndSourceModeStopAttributeRecovery() async throws {
         for changeSource in [false, true] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = try write(root, "source")
             try attributes(source, mode: 0o750, time: 123)
@@ -213,7 +192,7 @@ final class TransferMetadataIntegrationTests: XCTestCase {
     @MainActor
     func testUnreadablePreservedPermissionNeverCausesAutomaticPermissionExpansion() async throws {
         for directory in [false, true] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let content = try write(root, directory ? "source/child" : "source")
             let source = directory ? content.deletingLastPathComponent() : content
@@ -239,18 +218,17 @@ final class TransferMetadataIntegrationTests: XCTestCase {
         let directory = root.appendingPathComponent("remote")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let settings = TransferSettingsController(store: .init(fileURL: root.appendingPathComponent("settings.json")))
-        XCTAssertTrue(settings.save(.init(attributes: .init(preservePermissions: true, preserveModificationTime: true))))
+        settings.applyPreferences(.init(attributes: .init(preservePermissions: true, preserveModificationTime: true)))
         let manager = TransferRecoveryManager(store: .init(directoryURL: root.appendingPathComponent("recovery")))
-        let model = RemoteFilesModel(conflictPresenter: { _, _, reply in reply(.cancel, false); return {} })
-        model.configureTransferSettings(settings); model.configureRecovery(manager, profile: session.profile)
+        let model = RemoteFilesModel(environment: makeTestEnvironment(recovery: manager, transferSettings: settings), conflictPresenter: { _, _, reply in reply(.cancel, false); return {} })
         model.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: directory.path)
-        try await wait { model.canEnqueue }
+        try await eventually { model.canEnqueue }
         return (model, settings, manager)
     }
 
     @MainActor
     func testQueuedTaskKeepsCapturedAttributesAfterSettingsChange() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         let (model, settings, manager) = try await model(session, root: root)
         defer { model.disconnect(); client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "local/a.txt")
@@ -258,12 +236,13 @@ final class TransferMetadataIntegrationTests: XCTestCase {
         model.upload([source], expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
         let item = try XCTUnwrap(model.transferItems.first)
         model.pauseTransfer(item.id)
+        await manager.waitForUpdates()
         let record = try XCTUnwrap(manager.store.load().first)
         XCTAssertTrue(record.attributes.preservePermissions); XCTAssertTrue(record.attributes.preserveModificationTime)
         XCTAssertEqual(try TransferCheckpoint(fileURL: manager.store.checkpointURL(for: record.id)).attributes, record.attributes)
-        XCTAssertTrue(settings.save(.init()))
+        settings.applyPreferences(.init())
         model.resumeTransfer(item.id)
-        try await wait { item.state.isFinished && model.canTransfer }
+        try await eventually { item.state.isFinished && model.canTransfer }
         XCTAssertEqual(item.state, .completed)
         let target = root.appendingPathComponent("remote/a.txt")
         XCTAssertEqual(try stat(target).st_mode & 0o7777, 0o750)
@@ -272,16 +251,15 @@ final class TransferMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testBatchFailureStopsLaterRootsAndNewModelRecoversOriginalOptions() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         let (model, settings, manager) = try await model(session, root: root)
-        let replacement = RemoteFilesModel(conflictPresenter: { _, _, reply in reply(.cancel, false); return {} })
-        defer { replacement.disconnect(); model.disconnect(); client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        defer { model.disconnect(); client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let a = try write(root, "local/a"), b = try write(root, "local/b", Data([4]))
         try attributes(a, mode: 0o750, time: 123); try attributes(b, mode: 0o640, time: 456)
         try policy(root, ["denyName": "a"])
         model.upload([a, b], expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
         let failed = try XCTUnwrap(model.transferItems.first)
-        try await wait { failed.state.isFinished && model.canTransfer }
+        try await eventually { failed.state.isFinished && model.canTransfer }
         XCTAssertEqual(failed.state, .failed)
         guard failed.state == .failed else { return }
         let target = root.appendingPathComponent("remote/a"), second = root.appendingPathComponent("remote/b")
@@ -290,15 +268,18 @@ final class TransferMetadataIntegrationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
         let record = try XCTUnwrap(manager.pendingRecords.first)
         model.disconnect()
-        XCTAssertTrue(settings.save(.init()))
+        settings.applyPreferences(.init())
         try policy(root, [:])
         let restored = TransferRecoveryManager(store: manager.store)
-        replacement.configureTransferSettings(settings); replacement.configureRecovery(restored, profile: session.profile)
+        await restored.waitForUpdates()
+        let replacement = RemoteFilesModel(environment: makeTestEnvironment(recovery: restored, transferSettings: settings),
+                                           conflictPresenter: { _, _, reply in reply(.cancel, false); return {} })
+        defer { replacement.disconnect() }
         replacement.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.appendingPathComponent("remote").path)
-        try await wait { replacement.canEnqueue }
+        try await eventually { replacement.canEnqueue }
         replacement.recoverTransfer(record.id)
         let retried = try XCTUnwrap(replacement.transferItems.first)
-        try await wait { retried.state.isFinished && replacement.canTransfer }
+        try await eventually { retried.state.isFinished && replacement.canTransfer }
         XCTAssertEqual(retried.state, .completed)
         XCTAssertTrue(restored.pendingRecords.isEmpty)
         XCTAssertEqual(try stat(target).st_ino, inode)
@@ -309,18 +290,18 @@ final class TransferMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testFinderPromisePreservesAttributesAtSystemDestinationOnce() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         let (model, _, _) = try await model(session, root: root)
         defer { model.disconnect(); client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "remote/finder.txt")
         try attributes(source, mode: 0o640, time: 123)
-        model.refresh(); try await wait { model.canEnqueue }
+        model.refresh(); try await eventually { model.canEnqueue }
         let selected = try XCTUnwrap(model.files.first { $0.name == "finder.txt" })
         let promise = try XCTUnwrap(model.promiseProvider(for: selected) as? RemoteDownloadPromise)
         let target = root.appendingPathComponent("Finder renamed.txt")
         var callbacks = 0
         promise.filePromiseProvider(promise, writePromiseTo: target) { error in XCTAssertNil(error); callbacks += 1 }
-        try await wait { callbacks == 1 && model.canTransfer }
+        try await eventually { callbacks == 1 && model.canTransfer }
         XCTAssertEqual(callbacks, 1)
         XCTAssertEqual(try stat(target).st_mode & 0o7777, 0o640)
         XCTAssertEqual(try stat(target).st_mtimespec.tv_sec, 123)
@@ -331,7 +312,7 @@ final class TransferMetadataIntegrationTests: XCTestCase {
     @MainActor
     func testAttributeRecoveryRetainsOriginalRenamePolicyAndKnownSourceRequirement() async throws {
         for unknownSize in [false, true] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = try write(root, "source"), target = root.appendingPathComponent("target")
             if unknownSize { try policy(root, ["sourceName": "source", "unknownSize": true]) }
@@ -349,7 +330,7 @@ final class TransferMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testReplaceAndKeepBothApplyAttributesOnlyToInstalledDestination() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source.txt")
         try attributes(source, mode: 0o640, time: 123)
@@ -377,19 +358,20 @@ final class TransferMetadataIntegrationTests: XCTestCase {
 
     private func completeContentOnly(_ client: SFTPClient, source: URL, target: URL, checkpoint: TransferCheckpoint) async throws {
         // 在真实内容安装和属性阶段之间施加外部变化，不在产品中增加测试钩子。
-        try await client.perform {
+        try await client.transport.perform {
             try checkpoint.begin(); defer { checkpoint.end() }
             try checkpoint.bindRoot(source: source.path, requested: target.path, upload: false, resolvedSource: source.path, resolvedTarget: target.path)
-            var bytes: UInt64 = 0, skipped = 0
-            try client.resumeNode(source: source.path, requested: target.path, upload: false, canKeepBoth: true,
-                                  checkpoint: checkpoint, resolver: { _ in .cancel }, bytes: &bytes, skipped: &skipped, progress: { _ in }, depth: 0)
+            let plan = TransferPlan(source: source.path, requested: target.path, upload: false, canKeepBoth: true,
+                                    collision: .ask { _ in .cancel }, checkpoint: checkpoint)
+            let execution = TransferEngine.Execution(engine: client.transfers, plan: plan, progress: { _ in })
+            try execution.transferNode(source: plan.source, requested: plan.requested, canKeepBoth: plan.canKeepBoth, depth: 0)
         }
     }
 
     @MainActor
     func testLocalHardLinkAndSymbolicReplacementCannotReceiveAttributeWrites() async throws {
         for symbolic in [false, true] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = try write(root, "source"), target = root.appendingPathComponent("target")
             try attributes(source, mode: 0o750, time: 123)
@@ -416,7 +398,7 @@ final class TransferMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testCleanupOfAttributeFailurePreservesCompletedContentAndBindsOptions() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source"), target = root.appendingPathComponent("target")
         try attributes(source, mode: 0o750, time: 123)

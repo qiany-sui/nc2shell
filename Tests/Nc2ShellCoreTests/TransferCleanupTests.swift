@@ -5,7 +5,7 @@ final class TransferCleanupTests: XCTestCase {
     func testManifestCannotOverrideOriginalPartialFileDigest() throws {
         try fixture { task, checkpoint in
             var root = try bind(task, checkpoint)
-            root.phase = "copying"; root.offset = 10; root.prefixDigest = "original"
+            root.phase = .copying; root.offset = 10; root.prefixDigest = "original"
             try save(root, checkpoint)
             let item = TransferCleanupPlan.Item(path: root.temporary, remote: true,
                                                 snapshot: .init(directory: false, size: 10, modified: 2, digest: "replacement"), localDevice: nil)
@@ -17,10 +17,10 @@ final class TransferCleanupTests: XCTestCase {
     func testManifestCannotOverrideCompletedChildSnapshot() throws {
         try fixture { task, checkpoint in
             var root = try bind(task, checkpoint, directory: true)
-            root = replacingSnapshot(root, directorySnapshot(["child": fileSnapshot])); root.phase = "copying"
+            root = replacingSnapshot(root, directorySnapshot(["child": fileSnapshot])); root.phase = .copying
             try save(root, checkpoint)
             var child = record(checkpoint, source: root.source + "/child", requested: root.temporary + "/child", snapshot: fileSnapshot)
-            child.phase = "complete"; child.result = fileSnapshot
+            child.phase = .complete; child.result = fileSnapshot
             try save(child, checkpoint)
             var replaced = fileSnapshot; replaced.digest = "replacement"
             let item = TransferCleanupPlan.Item(path: child.target, remote: true, snapshot: replaced, localDevice: nil)
@@ -56,12 +56,12 @@ final class TransferCleanupTests: XCTestCase {
         for merge in [false, true] {
             try fixture { task, checkpoint in
                 var root = try bind(task, checkpoint, directory: true)
-                root.choice = merge ? "merge" : "new"
-                root.phase = merge ? "merging" : "copying"
+                root.choice = merge ? .merge : .new
+                root.phase = merge ? .merging : .copying
                 root = replacingSnapshot(root, directorySnapshot(["子目录": directorySnapshot(["a.txt": fileSnapshot])]))
                 try save(root, checkpoint)
                 var child = record(checkpoint, source: root.source + "/子目录", requested: (merge ? root.target : root.temporary) + "/子目录", snapshot: root.sourceSnapshot.children!["子目录"]!)
-                child.phase = "complete"; child.result = child.sourceSnapshot
+                child.phase = .complete; child.result = child.sourceSnapshot
                 try save(child, checkpoint)
                 let leaf = record(checkpoint, source: child.source + "/a.txt", requested: child.temporary + "/a.txt", snapshot: fileSnapshot)
                 try save(leaf, checkpoint)
@@ -94,7 +94,7 @@ final class TransferCleanupTests: XCTestCase {
         }
         try fixture { task, checkpoint in
             var root = try bind(task, checkpoint)
-            root.choice = "keepBoth"; root.target = "/remote/someone-else.txt"
+            root.choice = .keepBoth; root.target = "/remote/someone-else.txt"
             try save(root, checkpoint)
             XCTAssertThrowsError(try checkpoint.cleanupRoots(for: task))
             root.target = "/remote/a (2).txt"
@@ -112,7 +112,7 @@ final class TransferCleanupTests: XCTestCase {
         for wrongPath in [false, true] {
             try fixture { task, checkpoint in
                 var root = try bind(task, checkpoint, directory: true)
-                root = replacingSnapshot(root, directorySnapshot(["a.txt": fileSnapshot])); root.phase = "copying"
+                root = replacingSnapshot(root, directorySnapshot(["a.txt": fileSnapshot])); root.phase = .copying
                 try save(root, checkpoint)
                 var child = record(checkpoint, source: root.source + "/a.txt", requested: (wrongPath ? root.target : root.temporary) + "/a.txt", snapshot: fileSnapshot)
                 if !wrongPath { var snapshot = fileSnapshot; snapshot.size = 999; child = replacingSnapshot(child, snapshot) }
@@ -131,7 +131,7 @@ final class TransferCleanupTests: XCTestCase {
     }
     private func record(_ checkpoint: TransferCheckpoint, source: String, requested: String, snapshot: TransferCheckpoint.Snapshot) -> TransferCheckpoint.Record {
         .init(id: checkpoint.identifier(for: TransferCheckpoint.key(upload: true, source: source, requested: requested)), source: source,
-              requested: requested, upload: true, canKeepBoth: true, sourceSnapshot: snapshot, target: requested, choice: "new")
+              requested: requested, upload: true, canKeepBoth: true, sourceSnapshot: snapshot, target: requested, choice: .new)
     }
     private func save(_ record: TransferCheckpoint.Record, _ checkpoint: TransferCheckpoint) throws {
         try checkpoint.save(record, key: TransferCheckpoint.key(upload: record.upload, source: record.source, requested: record.requested))

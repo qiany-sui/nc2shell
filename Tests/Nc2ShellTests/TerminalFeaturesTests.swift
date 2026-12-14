@@ -43,21 +43,20 @@ final class TerminalFeaturesTests: XCTestCase {
     @MainActor
     func testDefaultSplitAndColumnPanelsPreserveLayoutAndSessions() throws {
         let root = try temporaryDirectory()
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             sessionFactory: { profile in TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in throw ProfileError("隔离测试不启动网络") } })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
         let first = model.connect(.init(name: "布局", host: "example.test"))
         let workspaceID = try XCTUnwrap(model.selectedWorkspace?.id)
         let second = try XCTUnwrap(model.split())
         let terminals = [first.terminal, second.terminal]
         XCTAssertEqual(model.selectedWorkspace?.axis, .rows)
         XCTAssertTrue(model.sidebarVisible && model.filesVisible)
-        model.resizeSplit(workspaceID, fraction: 0.32)
+        model.workspace.resizeSplit(workspaceID, fraction: 0.32)
         XCTAssertEqual(try XCTUnwrap(model.selectedWorkspace?.splitFraction), 0.32, accuracy: 0.001)
         _ = model.split(.columns)
         XCTAssertFalse(model.sidebarVisible || model.filesVisible)
         model.filesVisible = true
-        model.focus(first.id)
+        model.workspace.focus(first.id)
         XCTAssertTrue(model.filesVisible, "焦点切换不能再次收起用户手动打开的面板")
         _ = model.split(.rows)
         XCTAssertTrue(model.sidebarVisible && model.filesVisible)
@@ -70,7 +69,7 @@ final class TerminalFeaturesTests: XCTestCase {
         let third = model.connect(.init(name: "其他标签", host: "other.test"))
         XCTAssertFalse(model.sidebarVisible, "进入前收起的连接栏应保持收起")
         XCTAssertTrue(model.filesVisible)
-        model.selectWorkspace(workspaceID)
+        model.workspace.selectWorkspace(workspaceID)
         XCTAssertFalse(model.sidebarVisible || model.filesVisible)
         XCTAssertEqual(try XCTUnwrap(model.selectedWorkspace?.splitFraction), 0.32, accuracy: 0.001)
         model.close(second)
@@ -82,9 +81,8 @@ final class TerminalFeaturesTests: XCTestCase {
     @MainActor
     func testSplitKeepsSessionsAndFocusAcrossTabsAndClosingOnePane() async throws {
         let root = try temporaryDirectory()
-        let model = AppModel(store: ConnectionStore(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json")),
-                             sessionFactory: { profile in TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in throw ProfileError("隔离测试不启动网络") } })
+        let model = makeTestApp(store: ConnectionStore(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json")))
         let first = model.connect(.init(name: "A", host: "example.test"))
         let firstTerminal = first.terminal
         let workspaceID = try XCTUnwrap(model.selectedWorkspace?.id)
@@ -94,13 +92,13 @@ final class TerminalFeaturesTests: XCTestCase {
         XCTAssertFalse(first === second)
         XCTAssertFalse(first.files === second.files)
         XCTAssertTrue(model.selectedSession === second)
-        model.focus(first.id)
+        model.workspace.focus(first.id)
         XCTAssertTrue(model.selectedSession === first)
         _ = model.split(.rows)
         XCTAssertEqual(model.sessions.count, 2, "切换方向不能创建第三个会话")
         XCTAssertEqual(model.selectedWorkspace?.axis, .rows)
         let third = model.connect(.init(name: "B", host: "other.test"))
-        model.selectWorkspace(workspaceID)
+        model.workspace.selectWorkspace(workspaceID)
         XCTAssertTrue(model.selectedSession === first)
         XCTAssertTrue(first.terminal === firstTerminal)
         XCTAssertTrue(second.terminal === secondTerminal)
@@ -201,8 +199,8 @@ final class TerminalFeaturesTests: XCTestCase {
 
     @MainActor
     func testBehaviorSettingsResizeRealHistoryWithoutReplacingTerminalOrAlternateScreen() throws {
-        let session = TerminalSession(profile: .init(name: "History", host: "example.test"), directoryBookmarks: self.makeTestDirectoryBookmarks())
-        session.applyPreferences(TerminalPreferences())
+        let session = TerminalSession(profile: .init(name: "History", host: "example.test"), environment: makeTestEnvironment())
+        session.adapter.applyPreferences(TerminalPreferences())
         let view = session.terminal
         view.feed(text: "HISTORY_EARLY\r\n" + (0..<6_000).map { "line-\($0)\r\n" }.joined() + "HISTORY_LATEST")
         XCTAssertTrue(String(decoding: view.getTerminal().getBufferAsData(), as: UTF8.self).contains("HISTORY_EARLY"))
@@ -210,7 +208,7 @@ final class TerminalFeaturesTests: XCTestCase {
         view.feed(text: "\u{1b}[?1049hALT_SCREEN")
         let alternate = view.getTerminal().getBufferAsData(kind: .alt)
         let smaller = try JSONDecoder().decode(TerminalPreferences.self, from: behaviorSettingsData(scrollback: 5_000))
-        session.applyPreferences(smaller)
+        session.adapter.applyPreferences(smaller)
         XCTAssertTrue(session.terminal === view)
         XCTAssertEqual(view.getTerminal().getBufferAsData(kind: .alt), alternate)
         view.feed(text: "\u{1b}[?1049l")
@@ -219,7 +217,7 @@ final class TerminalFeaturesTests: XCTestCase {
         XCTAssertFalse(trimmed.contains("HISTORY_EARLY"))
         XCTAssertTrue(trimmed.contains("HISTORY_LATEST"))
         let larger = try JSONDecoder().decode(TerminalPreferences.self, from: behaviorSettingsData())
-        session.applyPreferences(larger)
+        session.adapter.applyPreferences(larger)
         view.feed(text: "\r\n" + (0..<11_000).map { "later-\($0)\r\n" }.joined())
         XCTAssertTrue(String(decoding: view.getTerminal().getBufferAsData(), as: UTF8.self).contains("HISTORY_LATEST"))
     }
@@ -227,39 +225,39 @@ final class TerminalFeaturesTests: XCTestCase {
     @MainActor
     func testHistoryReductionClearsStaleManualAndSearchSelectionsIncludingDeferredChanges() throws {
         for mode in ["manual", "search", "deferred"] {
-            let session = TerminalSession(profile: .init(name: "Selection", host: "example.test"), directoryBookmarks: self.makeTestDirectoryBookmarks())
-            session.applyPreferences(TerminalPreferences())
+            let session = TerminalSession(profile: .init(name: "Selection", host: "example.test"), environment: makeTestEnvironment())
+            session.adapter.applyPreferences(TerminalPreferences())
             let view = session.terminal
             view.feed(text: "EARLY_MATCH\r\n" + (0..<6_000).map { "line-\($0)\r\n" }.joined())
             if mode == "manual" { view.selection.select(row: 0) }
             else {
-                session.searchText = "EARLY_MATCH"
-                XCTAssertTrue(session.searchSummary.contains("1"))
+                session.adapter.searchText = "EARLY_MATCH"
+                XCTAssertTrue(session.adapter.searchSummary.contains("1"))
             }
             XCTAssertTrue(view.selection.active)
             if mode == "deferred" { view.feed(text: "\u{1b}[?1049hALT_MATCH") }
-            session.applyPreferences(try JSONDecoder().decode(TerminalPreferences.self, from: behaviorSettingsData(scrollback: 5_000)))
+            session.adapter.applyPreferences(try JSONDecoder().decode(TerminalPreferences.self, from: behaviorSettingsData(scrollback: 5_000)))
             if mode == "deferred" {
-                session.searchText = "ALT_MATCH"
+                session.adapter.searchText = "ALT_MATCH"
                 XCTAssertTrue(view.selection.active)
                 view.feed(text: "\u{1b}[?1049l")
             }
             XCTAssertFalse(view.selection.active, mode)
-            XCTAssertEqual(session.searchSummary, "", mode)
+            XCTAssertEqual(session.adapter.searchSummary, "", mode)
         }
     }
 
     @MainActor
     func testHistoryResizeSchedulesDisplayEvenWithoutNewRemoteOutput() async throws {
-        let session = TerminalSession(profile: .init(name: "Display", host: "example.test"), directoryBookmarks: self.makeTestDirectoryBookmarks())
-        session.applyPreferences(TerminalPreferences())
+        let session = TerminalSession(profile: .init(name: "Display", host: "example.test"), environment: makeTestEnvironment())
+        session.adapter.applyPreferences(TerminalPreferences())
         let view = session.terminal, capture = TerminalInputCapture()
         view.notifyUpdateChanges = true
         view.terminalDelegate = capture
         view.feed(text: (0..<6_000).map { "line-\($0)\r\n" }.joined())
         try await Task.sleep(nanoseconds: 100_000_000)
         capture.displayUpdates = 0
-        session.applyPreferences(try JSONDecoder().decode(TerminalPreferences.self, from: behaviorSettingsData(scrollback: 5_000)))
+        session.adapter.applyPreferences(try JSONDecoder().decode(TerminalPreferences.self, from: behaviorSettingsData(scrollback: 5_000)))
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertGreaterThan(capture.displayUpdates, 0, "远端静止时也要调度终端显示更新")
     }
@@ -269,8 +267,7 @@ final class TerminalFeaturesTests: XCTestCase {
         _ = NSApplication.shared
         let root = try temporaryDirectory()
         let store = TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json"))
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: store,
-                             sessionFactory: { profile in TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in throw ProfileError("隔离测试不启动网络") } })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: store)
         let first = model.connect(.init(name: "A", host: "example.test")), view = first.terminal
         let capture = TerminalInputCapture()
         view.terminalDelegate = capture
@@ -280,7 +277,7 @@ final class TerminalFeaturesTests: XCTestCase {
         XCTAssertEqual(capture.bytes, [0x1b, 0x62])
         capture.bytes = []
         let settings = try JSONDecoder().decode(TerminalPreferences.self, from: behaviorSettingsData())
-        try model.savePreferences(settings)
+        try model.saveSettings(terminal: settings, transfer: model.transferSettings.preferences)
         XCTAssertTrue(first.terminal === view)
         view.keyDown(with: event)
         XCTAssertEqual(String(decoding: capture.bytes, as: UTF8.self), "∫")
@@ -288,7 +285,7 @@ final class TerminalFeaturesTests: XCTestCase {
         XCTAssertFalse(second.terminal.optionAsMetaKey)
         XCTAssertEqual(second.terminal.getTerminal().options.scrollback, 50_000)
         XCTAssertEqual(try store.load(), settings)
-        try model.savePreferences(TerminalPreferences())
+        try model.saveSettings(terminal: TerminalPreferences(), transfer: model.transferSettings.preferences)
         XCTAssertTrue(view.optionAsMetaKey)
         XCTAssertTrue(second.terminal.optionAsMetaKey)
         XCTAssertEqual(second.terminal.getTerminal().options.scrollback, 10_000)
@@ -310,9 +307,8 @@ final class TerminalFeaturesTests: XCTestCase {
     func testNativeFocusUpdatesActivePaneAndDoesNotStealSearchField() async throws {
         _ = NSApplication.shared
         let root = try temporaryDirectory()
-        let model = AppModel(store: ConnectionStore(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json")),
-                             sessionFactory: { profile in TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in throw ProfileError("隔离测试不启动网络") } })
+        let model = makeTestApp(store: ConnectionStore(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json")))
         let first = model.connect(.init(name: "A", host: "example.test"))
         let second = try XCTUnwrap(model.split(.columns))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
@@ -321,8 +317,8 @@ final class TerminalFeaturesTests: XCTestCase {
         window.contentView = content
         let firstHost = TerminalFocusContainer(terminal: first.terminal)
         let secondHost = TerminalFocusContainer(terminal: second.terminal)
-        firstHost.onFocus = { model.focus(first.id, requestResponder: false) }
-        secondHost.onFocus = { model.focus(second.id, requestResponder: false) }
+        firstHost.onFocus = { model.workspace.focus(first.id, requestResponder: false) }
+        secondHost.onFocus = { model.workspace.focus(second.id, requestResponder: false) }
         content.addSubview(firstHost); content.addSubview(secondHost)
         XCTAssertTrue(window.makeFirstResponder(first.terminal))
         firstHost.observeFocus(); secondHost.observeFocus()
@@ -346,23 +342,22 @@ final class TerminalFeaturesTests: XCTestCase {
     @MainActor
     func testThemeAndFontApplyToExistingAndNewSessionsWithoutReplacingTerminal() async throws {
         let root = try temporaryDirectory()
-        let model = AppModel(store: ConnectionStore(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json")),
-                             sessionFactory: { profile in TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in throw ProfileError("隔离测试不启动网络") } })
+        let model = makeTestApp(store: ConnectionStore(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json")))
         let first = model.connect(.init(name: "A", host: "example.test")), terminal = model.selectedSession!.terminal
         XCTAssertEqual(first.terminal.font.pointSize, 16, "首次启动的默认字号应为16pt")
-        first.changeFontSize(by: 2)
-        first.resetFontSize()
+        first.adapter.changeFontSize(by: 2)
+        first.adapter.resetFontSize()
         XCTAssertEqual(first.terminal.font.pointSize, 16, "恢复默认字号应使用16pt")
         var settings = TerminalPreferences()
         settings.theme = .light
         settings.fontSize = 19
-        try model.savePreferences(settings)
+        try model.saveSettings(terminal: settings, transfer: model.transferSettings.preferences)
         XCTAssertTrue(first.terminal === terminal)
         XCTAssertEqual(first.terminal.font.pointSize, 19)
         XCTAssertEqual(first.terminal.nativeBackgroundColor, TerminalTheme.light.background)
-        first.changeFontSize(by: 2)
-        first.resetFontSize()
+        first.adapter.changeFontSize(by: 2)
+        first.adapter.resetFontSize()
         XCTAssertEqual(first.terminal.font.pointSize, 19)
         let next = model.connect(.init(name: "B", host: "example.test"))
         XCTAssertEqual(next.terminal.font.pointSize, 19)
@@ -372,7 +367,7 @@ final class TerminalFeaturesTests: XCTestCase {
     @MainActor
     func testFontChangeResizesAttachedTerminalWithoutResettingNormalScreenState() throws {
         _ = NSApplication.shared
-        let session = TerminalSession(profile: .init(name: "Font", host: "example.test"), directoryBookmarks: makeTestDirectoryBookmarks())
+        let session = TerminalSession(profile: .init(name: "Font", host: "example.test"), environment: makeTestEnvironment())
         let view = session.terminal, screen = view.getTerminal(), capture = TerminalInputCapture()
         let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -387,7 +382,7 @@ final class TerminalFeaturesTests: XCTestCase {
         XCTAssertEqual(redBold.fg, .ansi256(code: 1))
         XCTAssertTrue(redBold.style.contains(.bold))
 
-        session.changeFontSize(by: 4)
+        session.adapter.changeFontSize(by: 4)
 
         XCTAssertTrue(session.terminal === view && view.window === window)
         XCTAssertEqual(view.frame, frame)
@@ -408,15 +403,15 @@ final class TerminalFeaturesTests: XCTestCase {
 
     @MainActor
     func testFontPreferencesAndResetPreserveAlternateScreenAndSavedNormalCursor() throws {
-        let session = TerminalSession(profile: .init(name: "Alternate", host: "example.test"), directoryBookmarks: makeTestDirectoryBookmarks())
+        let session = TerminalSession(profile: .init(name: "Alternate", host: "example.test"), environment: makeTestEnvironment())
         let view = session.terminal, screen = view.getTerminal()
         view.feed(text: "PRIMARY\u{1b}[2;7r\u{1b}[3;4H\u{1b}[32m\u{1b}[?1049h\u{1b}[?1h\u{1b}[3;8r\u{1b}[4;5H\u{1b}[1;35m\u{1b}7A")
         let magentaBold = try XCTUnwrap(screen.getCharData(col: 4, row: 3)?.attribute)
         var preferences = TerminalPreferences()
         preferences.fontSize = 22
-        session.applyPreferences(preferences)
-        session.changeFontSize(by: -2)
-        session.resetFontSize()
+        session.adapter.applyPreferences(preferences)
+        session.adapter.changeFontSize(by: -2)
+        session.adapter.resetFontSize()
 
         XCTAssertEqual(view.font.pointSize, 22)
         XCTAssertTrue(screen.isCurrentBufferAlternate)
@@ -439,34 +434,34 @@ final class TerminalFeaturesTests: XCTestCase {
 
     @MainActor
     func testFontSizeLimitsAndUnchangedResetDoNotResizeOrClearSelection() {
-        let session = TerminalSession(profile: .init(name: "Font limits", host: "example.test"), directoryBookmarks: makeTestDirectoryBookmarks())
+        let session = TerminalSession(profile: .init(name: "Font limits", host: "example.test"), environment: makeTestEnvironment())
         let view = session.terminal, screen = view.getTerminal(), capture = TerminalInputCapture()
         view.terminalDelegate = capture
         for (amount, limit) in [(100.0, 28.0), (-100.0, 10.0)] {
-            session.changeFontSize(by: amount)
+            session.adapter.changeFontSize(by: amount)
             XCTAssertEqual(view.font.pointSize, limit)
             XCTAssertEqual(screen.buffer.scrollTop, 0)
             XCTAssertEqual(screen.buffer.scrollBottom, screen.rows - 1)
             view.feed(text: "\u{1b}[?1hSELECTED")
             view.selection.select(row: 0)
             capture.sizes.removeAll()
-            session.changeFontSize(by: amount)
+            session.adapter.changeFontSize(by: amount)
             XCTAssertEqual(view.font.pointSize, limit)
             XCTAssertTrue(capture.sizes.isEmpty)
             XCTAssertTrue(view.selectionActive)
             XCTAssertTrue(screen.applicationCursor)
         }
-        session.resetFontSize()
+        session.adapter.resetFontSize()
         view.selection.select(row: 0)
         capture.sizes.removeAll()
-        session.resetFontSize()
+        session.adapter.resetFontSize()
         XCTAssertTrue(capture.sizes.isEmpty)
         XCTAssertTrue(view.selectionActive)
     }
 
     @MainActor
     func testMidnightBlueAppliesAcrossThemesAndResizingWithoutResettingUnchangedPreferences() throws {
-        let session = TerminalSession(profile: .init(name: "Palette", host: "example.test"), directoryBookmarks: self.makeTestDirectoryBookmarks())
+        let session = TerminalSession(profile: .init(name: "Palette", host: "example.test"), environment: makeTestEnvironment())
         let terminal = session.terminal
         let sink = PaletteReplyCapture()
         terminal.terminalDelegate = sink
@@ -487,22 +482,22 @@ final class TerminalFeaturesTests: XCTestCase {
         var preferences = TerminalPreferences()
         for theme in [TerminalTheme.light, .solarized] {
             preferences.theme = theme
-            session.applyPreferences(preferences)
+            session.adapter.applyPreferences(preferences)
             XCTAssertEqual(try sink.color(4, in: terminal), originalBlue)
             XCTAssertEqual(try sink.color(12, in: terminal), originalBrightBlue)
         }
         preferences.theme = .midnight
-        session.applyPreferences(preferences)
+        session.adapter.applyPreferences(preferences)
         XCTAssertTrue(session.terminal === terminal)
         XCTAssertEqual(try sink.color(4, in: terminal), blue)
         terminal.feed(text: "\u{1b}]4;4;#112233\u{7}")
         let remoteOverride = try sink.color(4, in: terminal)
-        session.applyPreferences(preferences)
+        session.adapter.applyPreferences(preferences)
         XCTAssertEqual(try sink.color(4, in: terminal), remoteOverride)
         preferences.fontSize = 20
-        session.applyPreferences(preferences)
+        session.adapter.applyPreferences(preferences)
         XCTAssertEqual(try sink.color(4, in: terminal), remoteOverride, "只调整字号不应重置远端色板")
-        let next = TerminalSession(profile: .init(name: "Next", host: "example.test"), directoryBookmarks: self.makeTestDirectoryBookmarks())
+        let next = TerminalSession(profile: .init(name: "Next", host: "example.test"), environment: makeTestEnvironment())
         next.terminal.terminalDelegate = sink
         XCTAssertEqual(try sink.color(4, in: next.terminal), blue)
         XCTAssertEqual(try sink.color(4, in: standard), originalBlue)
@@ -510,34 +505,34 @@ final class TerminalFeaturesTests: XCTestCase {
 
     @MainActor
     func testSearchUsesScrollbackAndKeepsTerminalOutputUnchanged() async throws {
-        let session = TerminalSession(profile: .init(name: "Test", host: "example.test"), directoryBookmarks: self.makeTestDirectoryBookmarks())
-        session.dataReceived(slice: Array("中文 alpha\r\n中文 Alpha\r\n".utf8)[...])
+        let session = TerminalSession(profile: .init(name: "Test", host: "example.test"), environment: makeTestEnvironment())
+        session.runtime.dataReceived(slice: Array("中文 alpha\r\n中文 Alpha\r\n".utf8)[...])
         let before = session.terminal.getTerminal().getBufferAsData()
-        session.showFind()
-        XCTAssertTrue(session.searchVisible)
-        session.searchText = "中文"
+        session.adapter.showFind()
+        XCTAssertTrue(session.adapter.searchVisible)
+        session.adapter.searchText = "中文"
         XCTAssertEqual(session.terminal.searchMatchSummary("中文").total, 2)
-        XCTAssertTrue(session.searchSummary.contains("2"))
-        session.showFind(.next)
-        session.showFind(.previous)
-        session.searchOptions.caseSensitive = true
-        session.searchText = "alpha"
+        XCTAssertTrue(session.adapter.searchSummary.contains("2"))
+        session.adapter.showFind(.next)
+        session.adapter.showFind(.previous)
+        session.adapter.searchOptions.caseSensitive = true
+        session.adapter.searchText = "alpha"
         XCTAssertEqual(session.terminal.searchMatchSummary("alpha", options: SearchOptions(caseSensitive: true)).total, 1)
-        session.searchText = "没有这段文字"
-        XCTAssertEqual(session.searchSummary, "无匹配")
-        session.searchOptions.regex = true
-        session.searchText = "["
-        XCTAssertEqual(session.searchSummary, "正则表达式无效")
-        session.closeSearch()
-        XCTAssertFalse(session.searchVisible)
-        XCTAssertEqual(session.searchSummary, "")
-        session.searchOptions.regex = false
-        session.searchText = "中文"
-        session.closeSearch()
-        session.showFind()
-        XCTAssertTrue(session.searchSummary.contains("2"))
+        session.adapter.searchText = "没有这段文字"
+        XCTAssertEqual(session.adapter.searchSummary, "无匹配")
+        session.adapter.searchOptions.regex = true
+        session.adapter.searchText = "["
+        XCTAssertEqual(session.adapter.searchSummary, "正则表达式无效")
+        session.adapter.closeSearch()
+        XCTAssertFalse(session.adapter.searchVisible)
+        XCTAssertEqual(session.adapter.searchSummary, "")
+        session.adapter.searchOptions.regex = false
+        session.adapter.searchText = "中文"
+        session.adapter.closeSearch()
+        session.adapter.showFind()
+        XCTAssertTrue(session.adapter.searchSummary.contains("2"))
         XCTAssertEqual(session.terminal.getTerminal().getBufferAsData(), before)
-        XCTAssertNil(session.process)
+        XCTAssertNil(session.runtime.process)
     }
 
     func testOutputLogStripsSplitANSIAndPreservesSplitUTF8() throws {
@@ -553,6 +548,63 @@ final class TerminalFeaturesTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "中文红色\r\nend!\n")
         XCTAssertThrowsError(try TerminalOutputLog(fileURL: file))
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "中文红色\r\nend!\n")
+    }
+
+    @MainActor
+    func testWriterPreservesSplitCharactersAndFlushesLastPartialSequence() async throws {
+        let target = try temporaryDirectory().appendingPathComponent("ordered.log")
+        let delivery = DispatchQueue(label: "test.log-delivery", target: .main)
+        let writer = TerminalLogWriter(try TerminalOutputLog(fileURL: target), delivery: delivery) { _ in XCTFail("写入异常") }
+        let bytes = Array("中文\u{1b}[31m末尾\u{1b}[0m\r\n".utf8) + [0xe4, 0xb8]
+        for byte in bytes { writer.append([byte][...]) }
+        try await writer.close()
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "中文末尾\r\n\u{fffd}")
+    }
+
+    @MainActor
+    func testSlowLogPausesOnlyItsDeliveryQueueAndDrainsEveryByte() async throws {
+        let pipe = Pipe()
+        let delivery = DispatchQueue(label: "test.slow-log-delivery", target: .main)
+        let writer = TerminalLogWriter(TerminalOutputLog(handle: pipe.fileHandleForWriting), delivery: delivery) { _ in
+            XCTFail("写管道不应失败")
+        }
+        let gate = DispatchSemaphore(value: 0)
+        let resumed = expectation(description: "仅积压的会话暂停并在低水位恢复")
+        let (responsive, data): (Bool, Data?) = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result {
+                    let signalled = gate.wait(timeout: .now() + 5) == .success
+                    return (signalled, try pipe.fileHandleForReading.readToEnd())
+                })
+            }
+            let payload = Array(repeating: UInt8(65), count: 131_072)
+            for _ in 0..<8 { writer.append(payload[...]) }
+            XCTAssertTrue(writer.isSuspended)
+            delivery.async { resumed.fulfill() }
+            // 如果日志占用主线程，读端必须等到超时才能解开写端阻塞。
+            DispatchQueue.main.async { gate.signal() }
+            Task { try? await writer.close() } // 管道不是可 fsync 的普通文件。
+        }
+        XCTAssertTrue(responsive)
+        XCTAssertEqual(data, Data(repeating: 65, count: 1_048_576))
+        await fulfillment(of: [resumed], timeout: 3)
+        XCTAssertFalse(writer.isSuspended)
+    }
+
+    @MainActor
+    func testWriterDeliversOneFailureAndDoesNotContinueOnClosedHandle() async throws {
+        let target = try temporaryDirectory().appendingPathComponent("unwritable.log")
+        try Data("unchanged".utf8).write(to: target)
+        let log = try TerminalOutputLog(handle: FileHandle(forReadingFrom: target))
+        var failures = 0
+        let writer = TerminalLogWriter(log, delivery: DispatchQueue(label: "test.log-error", target: .main)) { _ in failures += 1 }
+        for _ in 0..<10 { writer.append([65][...]) }
+        do {
+            try await writer.close()
+            XCTFail("收尾时不能丢失写入错误")
+        } catch {}
+        XCTAssertEqual(failures, 1)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "unchanged")
     }
 
     func testOutputLogPropagatesRealWriteFailure() throws {
@@ -582,10 +634,10 @@ final class TerminalFeaturesTests: XCTestCase {
     @MainActor
     func testLoggingDefaultsOffAndCannotStartBeforeAuthentication() async throws {
         let file = try temporaryDirectory().appendingPathComponent("session.log")
-        let session = TerminalSession(profile: .init(name: "Test", host: "example.test"), directoryBookmarks: self.makeTestDirectoryBookmarks())
-        XCTAssertNil(session.logURL)
-        session.dataReceived(slice: Array("Password: ".utf8)[...])
-        XCTAssertThrowsError(try session.startLogging(to: file))
+        let session = TerminalSession(profile: .init(name: "Test", host: "example.test"), environment: makeTestEnvironment())
+        XCTAssertNil(session.adapter.logURL)
+        session.runtime.dataReceived(slice: Array("Password: ".utf8)[...])
+        XCTAssertThrowsError(try session.adapter.startLogging(to: file))
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         XCTAssertTrue(String(decoding: session.terminal.getTerminal().getBufferAsData(), as: UTF8.self).contains("Password:"))
     }

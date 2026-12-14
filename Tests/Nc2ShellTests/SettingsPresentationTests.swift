@@ -13,9 +13,8 @@ final class SettingsPresentationTests: XCTestCase {
         let terminal = TerminalSettingsStore(fileURL: root.appendingPathComponent("terminal.json"))
         let transfer = TransferPreferencesStore(fileURL: root.appendingPathComponent("transfer.json"))
         let controller = TransferSettingsController(store: transfer)
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: terminal, transferSettings: controller,
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: terminal, transferSettings: controller)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

@@ -5,28 +5,9 @@ import Nc2ShellCore
 
 final class TransferConflictModelTests: XCTestCase {
     @MainActor
-    private func connected(present: @escaping TransferConflictPrompt.Presenter) async throws -> (TerminalSession, RemoteFilesModel, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "冲突面板测试", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, control in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: control))
-        }
-        session.start()
-        try await eventually { session.state == .connected }
-        let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("conflict-model-\(UUID())")
-        for name in ["remote", "local", "next"] { try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true) }
-        let model = RemoteFilesModel(conflictPresenter: present)
-        model.connect(profile: profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.appendingPathComponent("remote").path)
-        try await eventually { model.canTransfer }
-        return (session, model, root)
-    }
-
-    @MainActor
     func testBatchDownloadSkipsConflictsAndContinuesWithAccurateSummary() async throws {
         var prompts = 0
-        let (session, model, root) = try await connected { _, _, reply in prompts += 1; reply(.skip, true); return {} }
+        let (session, model, root) = try await connectedQueue { _, _, reply in prompts += 1; reply(.skip, true); return {} }
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         for name in ["a.txt", "b.txt", "c.txt"] { try Data("remote".utf8).write(to: root.appendingPathComponent("remote/" + name)) }
         for name in ["a.txt", "b.txt"] { try Data("keep".utf8).write(to: root.appendingPathComponent("local/" + name)) }
@@ -43,7 +24,7 @@ final class TransferConflictModelTests: XCTestCase {
     @MainActor
     func testUploadConflictUsesCapturedTargetIfFollowingChangesBeforeDisplay() async throws {
         var reply: TransferConflictPrompt.Reply?
-        let (session, model, root) = try await connected { _, _, respond in reply = respond; return {} }
+        let (session, model, root) = try await connectedQueue { _, _, respond in reply = respond; return {} }
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("local/a.txt")
         try Data("new".utf8).write(to: source)
@@ -79,7 +60,7 @@ final class TransferConflictModelTests: XCTestCase {
     @MainActor
     func testUploadConflictRejectsPendingDecisionAfterFollowingRoundTrip() async throws {
         var reply: TransferConflictPrompt.Reply?
-        let (session, model, root) = try await connected { _, _, respond in reply = respond; return {} }
+        let (session, model, root) = try await connectedQueue { _, _, respond in reply = respond; return {} }
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("local/a.txt")
         let target = root.appendingPathComponent("remote/a.txt")
@@ -109,7 +90,7 @@ final class TransferConflictModelTests: XCTestCase {
     func testFinderConflictKeepsGivenTargetAndDisconnectCompletesEachPromiseOnce() async throws {
         var reply: TransferConflictPrompt.Reply?
         var closes = 0
-        let (session, model, root) = try await connected { _, conflict, respond in
+        let (session, model, root) = try await connectedQueue { _, conflict, respond in
             XCTAssertFalse(conflict.canKeepBoth)
             reply = respond
             return { closes += 1 }
@@ -138,14 +119,5 @@ final class TransferConflictModelTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("local/a.txt")), "local")
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("local/b.txt")), "local")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("local/a (2).txt").path))
-    }
-
-    @MainActor
-    private func eventually(_ condition: () -> Bool) async throws {
-        for _ in 0..<150 {
-            if condition() { return }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        throw NSError(domain: "Nc2Shell.ConflictModel", code: 1, userInfo: [NSLocalizedDescriptionKey: "等待测试条件超时"])
     }
 }

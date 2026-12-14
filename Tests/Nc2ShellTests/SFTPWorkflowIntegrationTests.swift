@@ -3,30 +3,6 @@ import Nc2ShellCore
 @testable import Nc2Shell
 
 final class SFTPWorkflowIntegrationTests: XCTestCase {
-    @MainActor
-    private func connected() async throws -> (TerminalSession, SFTPClient, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else {
-            throw XCTSkip("运行 scripts/integration-smoke.py 才会启用隔离 SSH 联调")
-        }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "文件工作流测试", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, controlPath in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] +
-                (try SSHCommand.arguments(profile: profile, controlPath: controlPath))
-        }
-        session.start()
-        for _ in 0..<150 {
-            if session.state == .connected { break }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        XCTAssertEqual(session.state, .connected)
-        let client = try SFTPClient(profile: profile, controlPath: XCTUnwrap(session.controlPath))
-        let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("workflow-\(UUID())")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        return (session, client, root)
-    }
-
     private func write(_ root: URL, _ name: String, _ data: Data) throws -> URL {
         let url = root.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -41,7 +17,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
 
     @MainActor
     func testPauseStopsAtChunkBoundaryAndResumeCompletesUploadAndDownload() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let content = Data(repeating: 42, count: 131_073)
         let source = try write(root, "local/source.bin", content)
@@ -70,7 +46,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
     @MainActor
     func testCancelAndDisconnectWakePausedTransfers() async throws {
         for disconnect in [false, true] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = try write(root, "source", Data(repeating: 7, count: 100_000))
             let target = root.appendingPathComponent("target")
@@ -95,7 +71,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteCopyStreamsBinaryTreeAndMovePreservesNamesAndContents() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let content = Data((0..<100_003).map { UInt8($0 % 251) })
         let source = try write(root, "source/中文 '目录/line\nname.bin", content).deletingLastPathComponent()
@@ -113,7 +89,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteOperationsRejectSelfDescendantAndSymbolicAliasBeforeChanges() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source/folder/nested/keep", Data([1])).deletingLastPathComponent().deletingLastPathComponent()
         let alias = root.appendingPathComponent("alias")
@@ -135,7 +111,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteCopyKeepBothSkipReplaceAndMergeReuseConflictRules() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source/a.txt", Data([1, 2, 3]))
         let target = try write(root, "target/a.txt", Data([9]))
@@ -159,7 +135,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteMoveMergeRetainsSkippedSourcesAndRemovesOnlyEmptySourceFolders() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let folder = try write(root, "source/folder/nested/same", Data([1])).deletingLastPathComponent().deletingLastPathComponent()
         _ = try write(root, "source/folder/move-me", Data([2]))
@@ -179,7 +155,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteCopyCancellationPreservesSourceAndOldDestination() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let content = Data(repeating: 42, count: 100_000)
         let source = try write(root, "source/file", content), target = try write(root, "target/file", Data([9]))
@@ -197,7 +173,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteMoveRejectsNestedLinksAndChangedSourceDuringConflict() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source/folder/keep", Data([1])).deletingLastPathComponent()
         let linked = try write(root, "elsewhere/keep", Data([8]))
@@ -228,7 +204,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteInstallFailureRestoresOldTargetAndKeepsSourceForCopyAndMove() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source/nc2-denied-install", Data([1, 2]))
         let target = try write(root, "target/nc2-denied-install", Data([9]))
@@ -247,7 +223,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteMoveCancelDuringMergeKeepsUnprocessedSourcesAndReportsPartialResult() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let folder = try write(root, "source/folder/a", Data([1])).deletingLastPathComponent()
         _ = try write(root, "source/folder/z", Data([2]))
@@ -265,7 +241,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteWholeDirectoryReplacementRemovesDestinationOnlyChildrenAndCopyRetainsSource() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source/folder/new", Data([1])).deletingLastPathComponent()
         _ = try write(root, "copy/folder/old", Data([9]))
@@ -281,7 +257,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteMoveKeepBothPreservesOldTargetAndCancelledReplacementReportsBackup() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source/a.txt", Data([1, 2]))
         let target = try write(root, "target/a.txt", Data([9]))
@@ -317,7 +293,7 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteCopyAllowsListingWithoutOptionalSizeAndTimeButChecksKnownAttributes() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source/file", Data([1, 2, 3]))
         let destination = root.appendingPathComponent("target")

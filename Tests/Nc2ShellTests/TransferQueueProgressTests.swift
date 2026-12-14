@@ -6,7 +6,35 @@ import XCTest
 final class TransferQueueProgressTests: XCTestCase {
     @MainActor
     private func item() -> TransferQueueItem {
-        TransferQueueItem(connectionID: UUID(), name: "sample", direction: .upload, source: "/source", target: "/target", isFilePromise: false)
+        TransferQueueItem(connectionID: UUID(), name: "sample", direction: .upload, source: "/source", target: "/target", recoveryID: UUID())
+    }
+
+    @MainActor
+    func testBatchUpdatesPublishAggregateWithReusedBytesAndIgnoreLateCallbacks() async throws {
+        let item = item()
+        item.state = .running
+        item.finishEstimation(100_000)
+        let progress = TransferProgress(item: item)
+        var values: [UInt64] = []
+        let subscription = item.$bytes.dropFirst().sink { values.append($0) }
+        defer { subscription.cancel() }
+        for index in 1...4_096 {
+            if index <= 100 { progress.reuse(1) }
+            progress.update(UInt64(index))
+        }
+        XCTAssertTrue(values.isEmpty)
+        try await eventually { item.bytes == 4_096 }
+        XCTAssertEqual(values, [4_096])
+        XCTAssertEqual(item.reusedBytes, 100)
+        progress.update(8_192)
+        progress.flush()
+        XCTAssertEqual(values, [4_096, 8_192])
+        item.state = .failed
+        progress.reuse(10)
+        progress.update(16_384)
+        progress.flush()
+        XCTAssertEqual(values, [4_096, 8_192])
+        XCTAssertEqual(item.reusedBytes, 100)
     }
 
     func testTransferSpeedUsesPerSecondSuffixAndClampsLargeRates() {

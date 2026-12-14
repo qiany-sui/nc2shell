@@ -55,10 +55,10 @@ final class TransferMetadataTests: XCTestCase {
         XCTAssertEqual(items.map(\.modifiedTime), [123, 456])
         XCTAssertEqual(items.first?.original.mode, 0o600)
         XCTAssertNil(cp.metadataProgress(for: key(parent)))
-        try cp.saveMetadataProgress([key(child): "applying"], for: key(parent))
-        XCTAssertEqual(cp.metadataProgress(for: key(parent))?[key(child)], "applying")
-        XCTAssertThrowsError(try cp.saveMetadataProgress(["arbitrary": "applying"], for: key(parent)))
-        XCTAssertThrowsError(try cp.saveMetadataProgress([key(child): "unknown"], for: key(parent)))
+        try cp.saveMetadataProgress([key(child): .applying], for: key(parent))
+        XCTAssertEqual(cp.metadataProgress(for: key(parent))?[key(child)], .applying)
+        XCTAssertThrowsError(try cp.saveMetadataProgress(["arbitrary": .applying], for: key(parent)))
+        XCTAssertThrowsError(try JSONDecoder().decode(TransferCheckpoint.MetadataProgress.self, from: Data(#""unknown""#.utf8)))
     }
 
     func testMergeSkipsExistingDirectoryAndSkippedChildButMapsRenamedChild() throws {
@@ -68,12 +68,12 @@ final class TransferMetadataTests: XCTestCase {
         let file = TransferCheckpoint.Snapshot(directory: false, size: 1, modified: 10, digest: "a", mode: 0o644)
         let snapshot = TransferCheckpoint.Snapshot(directory: true, modified: 20, children: ["a.txt": file, "skip": file], mode: 0o755)
         var parent = record(cp, source: "/source/folder", requested: "/remote/folder", snapshot: snapshot)
-        parent.choice = "merge"
+        parent.choice = .merge
         parent.result = .init(directory: true, modified: 30, children: ["a.txt": file, "a (2).txt": file, "skip": file], mode: 0o700)
         var child = record(cp, source: "/source/folder/a.txt", requested: "/remote/folder/a.txt", snapshot: file)
-        child.choice = "keepBoth"; child.target = "/remote/folder/a (2).txt"
+        child.choice = .keepBoth; child.target = "/remote/folder/a (2).txt"
         var skipped = record(cp, source: "/source/folder/skip", requested: "/remote/folder/skip", snapshot: file)
-        skipped.choice = "skip"; skipped.phase = "skipped"
+        skipped.choice = .skip; skipped.phase = .skipped
         try cp.bindRoot(source: parent.source, requested: parent.requested, upload: true, resolvedSource: parent.source, resolvedTarget: parent.requested)
         for entry in [parent, child, skipped] { try cp.save(entry, key: key(entry)) }
         XCTAssertEqual(try cp.metadataItems(for: parent).map(\.path), ["/remote/folder/a (2).txt"])
@@ -107,6 +107,6 @@ final class TransferMetadataTests: XCTestCase {
     private func record(_ cp: TransferCheckpoint, source: String, requested: String, snapshot: TransferCheckpoint.Snapshot) -> TransferCheckpoint.Record {
         let key = TransferCheckpoint.key(upload: true, source: source, requested: requested)
         return .init(id: cp.identifier(for: key), source: source, requested: requested, upload: true, canKeepBoth: true,
-                     sourceSnapshot: snapshot, target: requested, choice: "new", phase: "complete", result: snapshot)
+                     sourceSnapshot: snapshot, target: requested, choice: .new, phase: .complete, result: snapshot)
     }
 }

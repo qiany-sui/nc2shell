@@ -7,7 +7,7 @@ import Nc2ShellCore
 final class RemoteFileTableTests: XCTestCase {
     @MainActor
     func testNativeTableSwitchesUnchangedRowsBetweenSizeAndModificationTime() throws {
-        let model = RemoteFilesModel()
+        let model = RemoteFilesModel(environment: makeTestEnvironment())
         let calendar = Calendar(identifier: .gregorian)
         let modified = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 14, minute: 56)))
         let archive = RemoteFile(name: "release-app.tgz", size: 2_000, mode: 0o100600, modifiedTime: UInt32(modified.timeIntervalSince1970))
@@ -51,7 +51,7 @@ final class RemoteFileTableTests: XCTestCase {
 
     @MainActor
     func testBlankMenuOffersCommandsWithoutReplacingSelection() throws {
-        let model = RemoteFilesModel()
+        let model = RemoteFilesModel(environment: makeTestEnvironment())
         let file = RemoteFile(name: "release-app.tgz", size: 2_000, mode: 0o100600)
         try withTable(makeTable(model, files: [file], selection: .constant([file.name]))) { _, table in
             XCTAssertEqual(table.clickedRow, -1)
@@ -72,13 +72,9 @@ final class RemoteFileTableTests: XCTestCase {
 
     @MainActor
     func testBlankMenuDispatchesDirectoryActionsAndRechecksAfterRefresh() async throws {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "文件菜单测试", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: makeTestDirectoryBookmarks()) { profile, control in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: control))
-        }
+        let fixture = try loopbackFixture()
+        let profile = fixture.profile("文件菜单测试")
+        let session = TerminalSession(profile: profile, environment: makeTestEnvironment(), argumentBuilder: fixture.arguments)
         defer { session.disconnect() }
         session.start()
         let model = session.files

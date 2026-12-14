@@ -27,11 +27,14 @@ final class TransferSettingsTests: XCTestCase {
         let store = TransferPreferencesStore(fileURL: root.appendingPathComponent("transfer-settings.json"))
         try store.save(TransferPreferences(uploadLimitKiB: 1, downloadLimitKiB: 1))
         let controller = TransferSettingsController(store: store)
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                                settingsStore: .init(fileURL: root.appendingPathComponent("terminal.json")),
+                                transferSettings: controller)
         let activeLimiter = controller.limiter
         try activeLimiter.acquire(bytes: 32 * 1024, direction: .upload, check: {})
         try activeLimiter.acquire(bytes: 32 * 1024, direction: .download, check: {})
         let changed = TransferPreferences(maxConcurrentTransfers: 4)
-        XCTAssertTrue(controller.save(changed))
+        try model.saveSettings(terminal: model.preferences, transfer: changed)
         XCTAssertNil(controller.error)
         XCTAssertEqual(controller.preferences, changed)
         XCTAssertEqual(try store.load(), changed)
@@ -49,8 +52,10 @@ final class TransferSettingsTests: XCTestCase {
         let original = TransferPreferences(maxConcurrentTransfers: 3, uploadLimitKiB: 1024)
         try store.save(original)
         let controller = TransferSettingsController(store: store)
-        XCTAssertFalse(controller.save(TransferPreferences(uploadLimitKiB: -1)))
-        XCTAssertNotNil(controller.error)
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                                settingsStore: .init(fileURL: root.appendingPathComponent("terminal.json")),
+                                transferSettings: controller)
+        XCTAssertThrowsError(try model.saveSettings(terminal: model.preferences, transfer: .init(uploadLimitKiB: -1)))
         XCTAssertEqual(controller.preferences, original)
         XCTAssertEqual(try store.load(), original)
     }
@@ -63,9 +68,12 @@ final class TransferSettingsTests: XCTestCase {
         let bytes = Data("corrupt settings".utf8)
         try bytes.write(to: store.fileURL)
         let controller = TransferSettingsController(store: store)
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                                settingsStore: .init(fileURL: root.appendingPathComponent("terminal.json")),
+                                transferSettings: controller)
         XCTAssertNotNil(controller.error)
         XCTAssertEqual(controller.preferences, TransferPreferences())
-        XCTAssertFalse(controller.save(TransferPreferences(maxConcurrentTransfers: 1)))
+        XCTAssertThrowsError(try model.saveSettings(terminal: model.preferences, transfer: .init(maxConcurrentTransfers: 1)))
         XCTAssertEqual(try Data(contentsOf: store.fileURL), bytes)
         XCTAssertEqual(controller.preferences, TransferPreferences())
     }

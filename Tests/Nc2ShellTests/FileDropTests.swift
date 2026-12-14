@@ -38,7 +38,7 @@ final class FileDropTests: XCTestCase {
 
     @MainActor
     func testDisconnectedPanelRejectsDropImmediately() {
-        let model = RemoteFilesModel()
+        let model = RemoteFilesModel(environment: makeTestEnvironment())
         XCTAssertFalse(model.uploadDroppedItems([fileDropProvider(URL(fileURLWithPath: "/tmp/file"))]))
         XCTAssertFalse(model.isPreparingUpload)
         XCTAssertFalse(model.isTransferring)

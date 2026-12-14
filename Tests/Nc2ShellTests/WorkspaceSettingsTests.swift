@@ -82,9 +82,8 @@ final class WorkspaceSettingsTests: XCTestCase {
         let original = TerminalPreferences(), originalTransfer = TransferPreferences()
         try terminalStore.save(original)
         try transferStore.save(originalTransfer)
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: terminalStore,
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
         let controller = TransferSettingsController(store: transferStore)
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: terminalStore, transferSettings: controller)
         let limiter = controller.limiter
         let oldTerminalBytes = try Data(contentsOf: terminalStore.fileURL), oldTransferBytes = try Data(contentsOf: transferStore.fileURL)
         var changed = original
@@ -93,20 +92,43 @@ final class WorkspaceSettingsTests: XCTestCase {
         changed.scrollbackLines = 50_000
         changed.optionAsMetaKey = false
         changed.shortcuts[.find] = changed.shortcuts[.splitColumns]
-        XCTAssertThrowsError(try model.saveSettings(terminal: changed, transfer: .init(uploadLimitKiB: 512), controller: controller))
+        XCTAssertThrowsError(try model.saveSettings(terminal: changed, transfer: .init(uploadLimitKiB: 512)))
         changed.shortcuts[.find] = AppShortcut(key: "k")
-        XCTAssertThrowsError(try model.saveSettings(terminal: changed, transfer: .init(downloadLimitKiB: -1), controller: controller))
+        XCTAssertThrowsError(try model.saveSettings(terminal: changed, transfer: .init(downloadLimitKiB: -1)))
         XCTAssertEqual(try Data(contentsOf: terminalStore.fileURL), oldTerminalBytes)
         XCTAssertEqual(try Data(contentsOf: transferStore.fileURL), oldTransferBytes)
         XCTAssertEqual(model.preferences, original)
         XCTAssertEqual(controller.preferences, originalTransfer)
         let transfer = TransferPreferences(maxConcurrentTransfers: 3, uploadLimitKiB: 512, attributes: .init(preservePermissions: true))
-        try model.saveSettings(terminal: changed, transfer: transfer, controller: controller)
+        try model.saveSettings(terminal: changed, transfer: transfer)
         XCTAssertEqual(try terminalStore.load(), changed)
         XCTAssertEqual(try transferStore.load(), transfer)
         XCTAssertEqual(model.preferences, changed)
         XCTAssertEqual(controller.preferences, transfer)
         XCTAssertTrue(controller.limiter === limiter)
+    }
+
+    func testExternalSettingsChangeDoesNotOverwriteEitherFileOrApplyDraft() throws {
+        for changeTerminal in [false, true] {
+            let root = try directory()
+            let terminal = TerminalSettingsStore(fileURL: root.appendingPathComponent("terminal.json"))
+            let transfer = TransferPreferencesStore(fileURL: root.appendingPathComponent("transfer.json"))
+            try terminal.save(TerminalPreferences())
+            try transfer.save(TransferPreferences())
+            let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                                    settingsStore: terminal, transferSettings: .init(store: transfer))
+            var edited = model.preferences
+            edited.fontSize = 21
+            if changeTerminal { try terminal.save(edited) }
+            else { try transfer.save(.init(uploadLimitKiB: 512)) }
+            let first = try Data(contentsOf: terminal.fileURL), second = try Data(contentsOf: transfer.fileURL)
+            edited.fontSize = 25
+            XCTAssertThrowsError(try model.saveSettings(terminal: edited, transfer: .init(uploadLimitKiB: 100)))
+            XCTAssertEqual(try Data(contentsOf: terminal.fileURL), first)
+            XCTAssertEqual(try Data(contentsOf: transfer.fileURL), second)
+            XCTAssertEqual(model.preferences, TerminalPreferences())
+            XCTAssertEqual(model.transferSettings.preferences, TransferPreferences())
+        }
     }
 
     func testCorruptTransferFilePreventsTerminalSave() throws {
@@ -117,12 +139,11 @@ final class WorkspaceSettingsTests: XCTestCase {
         let original = try Data(contentsOf: terminalStore.fileURL)
         let broken = Data("broken".utf8)
         try broken.write(to: transferStore.fileURL)
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: terminalStore,
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
         let controller = TransferSettingsController(store: transferStore)
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: terminalStore, transferSettings: controller)
         var changed = model.preferences
         changed.fontSize = 22
-        XCTAssertThrowsError(try model.saveSettings(terminal: changed, transfer: TransferPreferences(), controller: controller))
+        XCTAssertThrowsError(try model.saveSettings(terminal: changed, transfer: TransferPreferences()))
         XCTAssertEqual(try Data(contentsOf: terminalStore.fileURL), original)
         XCTAssertEqual(try Data(contentsOf: transferStore.fileURL), broken)
     }
@@ -137,12 +158,11 @@ final class WorkspaceSettingsTests: XCTestCase {
             let blockedParent = root.appendingPathComponent("not-created-yet")
             let transferStore = TransferPreferencesStore(fileURL: blockedParent.appendingPathComponent(String(repeating: "x", count: 300) + ".json"))
             XCTAssertNoThrow(try transferStore.load())
-            let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: terminalStore,
-                                 sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
             let controller = TransferSettingsController(store: transferStore)
+            let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: terminalStore, transferSettings: controller)
             var changed = model.preferences
             changed.fontSize = 22
-            XCTAssertThrowsError(try model.saveSettings(terminal: changed, transfer: TransferPreferences(), controller: controller))
+            XCTAssertThrowsError(try model.saveSettings(terminal: changed, transfer: TransferPreferences()))
             XCTAssertTrue(FileManager.default.fileExists(atPath: blockedParent.path), "应实际进入第二份设置写入，不能只覆盖预检失败")
             XCTAssertEqual(try? Data(contentsOf: terminalStore.fileURL), original)
             XCTAssertEqual(model.preferences, TerminalPreferences())
@@ -152,8 +172,7 @@ final class WorkspaceSettingsTests: XCTestCase {
 
     func testSettingsAndConnectionEditorCannotReplaceEachOther() throws {
         let root = try directory()
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: .init(fileURL: root.appendingPathComponent("terminal.json")),
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: .init(fileURL: root.appendingPathComponent("terminal.json")))
         model.newConnection()
         model.showSettings()
         XCTAssertFalse(model.settingsPresented)

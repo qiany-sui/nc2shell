@@ -3,35 +3,6 @@ import Nc2ShellCore
 @testable import Nc2Shell
 
 final class TransferSizeEstimationTests: XCTestCase {
-    @MainActor
-    private func connected() async throws -> (TerminalSession, SFTPClient, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else {
-            throw XCTSkip("运行 scripts/integration-smoke.py 才会启用隔离 SSH 联调")
-        }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "传输大小测试", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, controlPath in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] +
-                (try SSHCommand.arguments(profile: profile, controlPath: controlPath))
-        }
-        session.start()
-        try await eventually { session.state == .connected }
-        let client = try SFTPClient(profile: profile, controlPath: XCTUnwrap(session.controlPath))
-        let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("estimate-\(UUID())")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        return (session, client, root)
-    }
-
-    @MainActor
-    private func eventually(_ condition: () -> Bool) async throws {
-        for _ in 0..<150 {
-            if condition() { return }
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        XCTFail("等待估算状态超时")
-        throw SFTPError.message("测试等待超时")
-    }
 
     private func write(_ root: URL, _ name: String, count: Int) throws -> URL {
         let url = root.appendingPathComponent(name)
@@ -42,7 +13,7 @@ final class TransferSizeEstimationTests: XCTestCase {
 
     @MainActor
     func testMixedSourcesIncludeNestedHiddenAndEmptyContentsWithoutWritingTargets() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let single = try write(root, "独立文件", count: 7)
         let nested = try write(root, "目录/nested/中文 '\n.bin", count: 3)
@@ -68,7 +39,7 @@ final class TransferSizeEstimationTests: XCTestCase {
 
     @MainActor
     func testLinksAndMissingSourcesYieldUnknownWithoutFollowingOrChangingThem() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let content = try write(root, "outside/keep", count: 9)
         let tree = root.appendingPathComponent("source")
@@ -90,7 +61,7 @@ final class TransferSizeEstimationTests: XCTestCase {
 
     @MainActor
     func testUnknownRemoteAttributesPermissionsAndOverflowDoNotBecomeZeroOrBlockLaterTransfer() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let unknown = try write(root, "nc2-estimate-unknown-size", count: 3)
         let denied = try write(root, "nc2-estimate-denied", count: 4)
@@ -108,8 +79,56 @@ final class TransferSizeEstimationTests: XCTestCase {
     }
 
     @MainActor
+    func testEstimateProtocolErrorInvalidatesChannel() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let invalid = try write(root, "nc2-estimate-wrong-id", count: 1)
+        do {
+            _ = try await client.estimateDownloadBytes([invalid.path])
+            XCTFail("响应序号异常不能当作未知大小")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("序号")) }
+        do {
+            _ = try await client.list(path: root.path)
+            XCTFail("通道失去同步后不能再用")
+        } catch {}
+    }
+
+    @MainActor
+    func testTruncatedAttributePayloadInvalidatesChannelDuringEstimation() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let invalid = try write(root, "nc2-estimate-truncated", count: 1)
+        do {
+            _ = try await client.estimateDownloadBytes([invalid.path])
+            XCTFail("已声明但被截断的属性不能当作未知大小")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("不完整"), error.localizedDescription) }
+        do {
+            _ = try await client.list(path: root.path)
+            XCTFail("不能继续使用返回截断数据的通道")
+        } catch {}
+    }
+
+    @MainActor
+    func testRemoteMoveRefusesOverflowBeforeChangingSourceOrDestination() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let source = try write(root, "folder/nc2-estimate-max-size", count: 1)
+        _ = try write(root, "folder/extra", count: 1)
+        let target = root.appendingPathComponent("target")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let list = try await client.list(path: root.path)
+        let folder = try XCTUnwrap(list.files.first { $0.name == "folder" })
+        do {
+            _ = try await client.move(folder, from: root.path, toDirectory: target.path, resolveConflict: { _ in .cancel })
+            XCTFail("目录总量溢出应在移动前拒绝")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("大小"), error.localizedDescription) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.path), [])
+    }
+
+    @MainActor
     func testPauseBeforeScanningKeepsBothDirectionsPendingAndResumeProducesTotal() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "file", count: 3)
         for upload in [true, false] {
@@ -130,7 +149,7 @@ final class TransferSizeEstimationTests: XCTestCase {
 
     @MainActor
     func testPauseDuringRemoteScanWaitsAtRequestBoundaryAndResumeCompletes() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let file = try write(root, "nc2-estimate-delayed/file", count: 6)
         var finished = false
@@ -151,7 +170,7 @@ final class TransferSizeEstimationTests: XCTestCase {
     @MainActor
     func testCancelAndDisconnectDuringPausedRemoteScanThrowInsteadOfReturningUnknown() async throws {
         for disconnect in [false, true] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let file = try write(root, "nc2-estimate-delayed/file", count: 6)
             let finished = expectation(description: "取消唤醒扫描")
@@ -174,7 +193,7 @@ final class TransferSizeEstimationTests: XCTestCase {
 
     @MainActor
     func testExcessiveDepthReturnsUnknownWithoutEnteringUnsupportedTransfer() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let relative = Array(repeating: "d", count: 65).joined(separator: "/")
         _ = try write(root, relative + "/file", count: 1)

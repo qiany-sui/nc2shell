@@ -3,22 +3,6 @@ import Nc2ShellCore
 @testable import Nc2Shell
 
 final class RemoteSearchIntegrationTests: XCTestCase {
-    @MainActor
-    private func connected() async throws -> (TerminalSession, SFTPClient, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "搜索验收", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, control in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: control))
-        }
-        session.start()
-        try await eventually { session.state == .connected }
-        let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("search-\(UUID())")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        return (session, try SFTPClient(profile: profile, controlPath: XCTUnwrap(session.controlPath)), root)
-    }
-
     private func write(_ root: URL, _ name: String) throws -> URL {
         let url = root.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -28,7 +12,7 @@ final class RemoteSearchIntegrationTests: XCTestCase {
 
     @MainActor
     func testFilterPrefillsSearchAndWaitsForSubmission() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         let files = session.files
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let target = try write(root, "nested/Release notes.txt")
@@ -53,7 +37,7 @@ final class RemoteSearchIntegrationTests: XCTestCase {
 
     @MainActor
     func testNestedNamesHiddenAndLinksUseFullPathsWithoutFollowingLinks() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let a = try write(root, "tree/a/中文 Match\n.txt"), b = try write(root, "tree/b/中文 Match\n.txt")
         let hidden = try write(root, "tree/.hidden/MATCH.txt")
@@ -75,7 +59,7 @@ final class RemoteSearchIntegrationTests: XCTestCase {
 
     @MainActor
     func testChildPermissionFailureKeepsOtherResultsButRootFailureThrows() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let good = try write(root, "good/match"), denied = try write(root, "nc2-search-denied/match")
         _ = try write(root, "nc2-search-missing/match")
@@ -88,7 +72,7 @@ final class RemoteSearchIntegrationTests: XCTestCase {
 
     @MainActor
     func testInvalidProtocolListingStopsInsteadOfClaimingComplete() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         _ = try write(root, "nc2-search-invalid/match")
         do { _ = try await client.search(directory: root.path, query: "match", includeHidden: true); XCTFail("无效响应不能变成成功") }
@@ -96,18 +80,37 @@ final class RemoteSearchIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testSimilarLookingNamesCannotCollapseIntoOneTransferOrSelection() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        _ = try write(root, "nc2-search-equivalent/first")
+        _ = try write(root, "nc2-search-equivalent/second")
+        let source = root.appendingPathComponent("nc2-search-equivalent")
+        let target = root.appendingPathComponent("target")
+        do {
+            _ = try await client.list(path: source.path)
+            XCTFail("列表不能将两项折叠成一个可操作目标")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("同形文件名"), error.localizedDescription) }
+        do {
+            _ = try await client.download(remote: source.path, local: target, resolveConflict: { _ in .replace },
+                                          checkpoint: TransferCheckpoint(fileURL: root.appendingPathComponent("checkpoint.json")))
+            XCTFail("不能下载重名的目录快照")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("同形文件名"), error.localizedDescription) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    @MainActor
     func testActiveUploadContinuesWhileSearchWaitsForAnotherDirectory() async throws {
-        let (session, client, root) = try await connected()
-        let files = RemoteFilesModel()
+        let (session, client, root) = try await connectedSFTP()
+        let settings = TransferSettingsController(store: .init(fileURL: root.appendingPathComponent("settings.json")))
+        settings.applyPreferences(.init(maxConcurrentTransfers: 2, uploadLimitKiB: 128, downloadLimitKiB: 0))
+        let files = RemoteFilesModel(environment: makeTestEnvironment(transferSettings: settings))
         defer { client.cancel(); files.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "local-source")
         try Data(repeating: 7, count: 2 * 1_048_576).write(to: source)
         let target = root.appendingPathComponent("target")
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
         _ = try write(root, "nc2-estimate-delayed/match")
-        let settings = TransferSettingsController(store: .init(fileURL: root.appendingPathComponent("settings.json")))
-        XCTAssertTrue(settings.save(.init(maxConcurrentTransfers: 2, uploadLimitKiB: 128, downloadLimitKiB: 0)))
-        files.configureTransferSettings(settings)
         files.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: target.path)
         try await eventually { files.canEnqueue }
         files.upload([source], expectedPath: target.path, connectionID: files.connectionID, revision: files.locationRevision)
@@ -130,7 +133,7 @@ final class RemoteSearchIntegrationTests: XCTestCase {
 
     @MainActor
     func testResultLimitAndDepthAreExplicitlyIncomplete() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let many = root.appendingPathComponent("many")
         for index in 0..<1001 { _ = try write(many, "match-\(index)") }
@@ -146,7 +149,7 @@ final class RemoteSearchIntegrationTests: XCTestCase {
 
     @MainActor
     func testSearchKeepsCapturedRootWhileBrowsingAndOpensResultParent() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         let files = session.files
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let target = try write(root, "source/nested/.Match.txt")
@@ -172,7 +175,7 @@ final class RemoteSearchIntegrationTests: XCTestCase {
 
     @MainActor
     func testSearchCancellationAndLateRepliesDoNotCancelTransferOrReplaceNextQuery() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         let files = session.files
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let slow = try write(root, "nc2-estimate-delayed/old-match")
@@ -202,7 +205,7 @@ final class RemoteSearchIntegrationTests: XCTestCase {
 
     @MainActor
     func testDisconnectInvalidatesSearchResultsAndReconnectClearsThem() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         let files = session.files
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         _ = try write(root, "match")
@@ -223,7 +226,7 @@ final class RemoteSearchIntegrationTests: XCTestCase {
     @MainActor
     func testCancelOrDisconnectStopsSearchWithoutTouchingFiles() async throws {
         for disconnect in [false, true] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let source = try write(root, "nc2-estimate-delayed/match")
             let search = Task { try await client.search(directory: source.deletingLastPathComponent().path, query: "match", includeHidden: true) }
@@ -242,13 +245,5 @@ final class RemoteSearchIntegrationTests: XCTestCase {
             do { _ = try await client.search(directory: "/", query: query, includeHidden: false); XCTFail("应拒绝无效查询") }
             catch { XCTAssertTrue(error.localizedDescription.contains("搜索名称")) }
         }
-    }
-
-    @MainActor private func eventually(_ predicate: () -> Bool) async throws {
-        for _ in 0..<150 {
-            if predicate() { return }
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        throw ProfileError("等待搜索状态超时")
     }
 }

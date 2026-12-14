@@ -7,7 +7,7 @@ import Nc2ShellCore
 final class SecondaryDialogUITests: XCTestCase {
     @MainActor
     func testNewFolderShowsInlineErrorOnlyAfterEditing() {
-        let location = RemoteFileDialogLocation(RemoteFilesModel())
+        let location = RemoteFileDialogLocation(RemoteFilesModel(environment: makeTestEnvironment()))
         let edit = RemoteNameEdit(file: nil, location: location, server: "demo@example.test")
 
         XCTAssertNil(edit.inlineValidationError(for: "", hasEdited: false))
@@ -26,7 +26,7 @@ final class SecondaryDialogUITests: XCTestCase {
     @MainActor
     func testSearchFocusesPrefilledQueryAndSubmitsUsingEnter() async throws {
         _ = NSApplication.shared
-        let files = RemoteFilesModel()
+        let files = RemoteFilesModel(environment: makeTestEnvironment())
         var attempts = 0
         files.search.connect(connectionID: files.connectionID) {
             attempts += 1
@@ -69,15 +69,5 @@ final class SecondaryDialogUITests: XCTestCase {
                                                    windowNumber: window.windowNumber, context: nil, characters: "\r",
                                                    charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
         window.sendEvent(event)
-    }
-
-    @MainActor
-    private func eventually(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async throws {
-        for _ in 0..<120 {
-            if condition() { return }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        XCTFail("等待弹窗状态变化超时", file: file, line: line)
-        throw ProfileError("等待弹窗状态变化超时")
     }
 }

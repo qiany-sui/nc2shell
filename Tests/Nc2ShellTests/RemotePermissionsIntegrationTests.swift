@@ -6,7 +6,7 @@ import Nc2ShellCore
 final class RemotePermissionsIntegrationTests: XCTestCase {
     @MainActor
     func testFileSheetsValidateInlineAndRejectOldDirectoryRevision() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let model = session.files
         let source = root.appendingPathComponent("source.txt")
@@ -15,7 +15,7 @@ final class RemotePermissionsIntegrationTests: XCTestCase {
         XCTAssertEqual(chmod(source.path, 0o600), 0)
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
         model.browse(root.path)
-        try await wait { model.path == root.path && model.canManageFiles }
+        try await eventually { model.path == root.path && model.canManageFiles }
         let file = try XCTUnwrap(model.files.first { $0.name == source.lastPathComponent })
         let location = RemoteFileDialogLocation(model)
         let name = RemoteNameEdit(file: file, location: location, server: "demo@example.test")
@@ -33,7 +33,7 @@ final class RemotePermissionsIntegrationTests: XCTestCase {
         XCTAssertEqual(try mode(source), 0o600)
 
         model.refresh()
-        try await wait { model.path == root.path && model.canManageFiles }
+        try await eventually { model.path == root.path && model.canManageFiles }
         XCTAssertFalse(name.submit("should-not-rename.txt", to: model))
         XCTAssertFalse(relocate.submit(target.path, to: model))
         XCTAssertFalse(permissions.apply("644", to: model))
@@ -44,26 +44,26 @@ final class RemotePermissionsIntegrationTests: XCTestCase {
         XCTAssertEqual(fresh.placeholder, "文件夹名称")
         XCTAssertFalse(fresh.canSubmit("", to: model))
         XCTAssertTrue(fresh.submit(" 示例目录 ", to: model))
-        try await wait { model.files.contains { $0.name == " 示例目录 " } && model.canManageFiles }
+        try await eventually { model.files.contains { $0.name == " 示例目录 " } && model.canManageFiles }
 
         let currentFile = try XCTUnwrap(model.files.first { $0.name == source.lastPathComponent })
         let copy = RemoteRelocationEdit(files: [currentFile], copy: true, location: RemoteFileDialogLocation(model),
                                         server: "demo@example.test", bookmarks: [target.path], recentPaths: [root.path])
         let copied = target.appendingPathComponent(source.lastPathComponent)
         XCTAssertTrue(copy.submit(try XCTUnwrap(copy.bookmarks.first), to: model))
-        try await wait { FileManager.default.fileExists(atPath: copied.path) && model.canManageFiles }
+        try await eventually { FileManager.default.fileExists(atPath: copied.path) && model.canManageFiles }
         XCTAssertEqual(try Data(contentsOf: copied), Data([4, 2]))
 
         let permissionsFile = try XCTUnwrap(model.files.first { $0.name == source.lastPathComponent })
         let currentPermissions = RemotePermissionEdit(file: permissionsFile, location: RemoteFileDialogLocation(model),
                                                       server: "demo@example.test")
         XCTAssertTrue(currentPermissions.apply("640", to: model))
-        try await wait { (try? self.mode(source)) == 0o640 && model.canManageFiles }
+        try await eventually { (try? self.mode(source)) == 0o640 && model.canManageFiles }
     }
 
     @MainActor
     func testPropertiesSheetKeepsSymbolicLinksReadOnly() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let model = session.files
         let target = root.appendingPathComponent("target")
@@ -72,43 +72,13 @@ final class RemotePermissionsIntegrationTests: XCTestCase {
         XCTAssertEqual(chmod(target.path, 0o600), 0)
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
         model.browse(root.path)
-        try await wait { model.path == root.path && model.canManageFiles }
+        try await eventually { model.path == root.path && model.canManageFiles }
         let file = try XCTUnwrap(model.files.first { $0.name == link.lastPathComponent })
         let properties = RemotePermissionEdit(file: file, location: RemoteFileDialogLocation(model), server: "demo@example.test")
         XCTAssertEqual(properties.fullPath, link.path)
         XCTAssertFalse(properties.supportsPermissions)
         XCTAssertFalse(properties.apply("644", to: model))
         XCTAssertEqual(try mode(target), 0o600)
-    }
-
-    @MainActor
-    private func connected() async throws -> (TerminalSession, SFTPClient, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else {
-            throw XCTSkip("运行 scripts/integration-smoke.py 启用隔离 SSH 联调")
-        }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "权限测试", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, controlPath in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] +
-                (try SSHCommand.arguments(profile: profile, controlPath: controlPath))
-        }
-        session.start()
-        try await wait { session.state == .connected }
-        let client = try SFTPClient(profile: profile, controlPath: XCTUnwrap(session.controlPath))
-        let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("permissions-\(UUID())")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        return (session, client, root)
-    }
-
-    @MainActor
-    private func wait(_ condition: () -> Bool) async throws {
-        for _ in 0..<300 {
-            if condition() { return }
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        XCTFail("等待权限测试条件超时")
-        throw SFTPError.message("测试超时")
     }
 
     private func item(_ client: SFTPClient, _ url: URL) async throws -> RemoteFile {
@@ -124,7 +94,7 @@ final class RemotePermissionsIntegrationTests: XCTestCase {
 
     @MainActor
     func testPermissionWritePreservesContentTimeChildrenAndSpecialBits() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let folder = root.appendingPathComponent("中文 '文件夹")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -146,7 +116,7 @@ final class RemotePermissionsIntegrationTests: XCTestCase {
 
     @MainActor
     func testPermissionWriteAcceptsListingWithoutSizeOrModificationTime() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("nc2-permissions-partial-listing")
         try Data([1, 2, 3]).write(to: file)
@@ -163,7 +133,7 @@ final class RemotePermissionsIntegrationTests: XCTestCase {
 
     @MainActor
     func testPermissionWriteRejectsChangedKnownSizeOrModificationTime() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let originalTime = Date(timeIntervalSince1970: 1_700_000_000)
         for sizeChanged in [true, false] {
@@ -189,7 +159,7 @@ final class RemotePermissionsIntegrationTests: XCTestCase {
 
     @MainActor
     func testInvalidInputChangedSnapshotAndSymbolicAliasCannotChangePermissions() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("file")
         try Data([1]).write(to: file); XCTAssertEqual(chmod(file.path, 0o600), 0)
@@ -214,7 +184,7 @@ final class RemotePermissionsIntegrationTests: XCTestCase {
 
     @MainActor
     func testDeniedOrIgnoredPermissionWriteNeverReportsSuccess() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         for name in ["nc2-permissions-denied", "nc2-permissions-ignored"] {
             let file = root.appendingPathComponent(name)
@@ -231,13 +201,13 @@ final class RemotePermissionsIntegrationTests: XCTestCase {
     @MainActor
     func testCancelAndDisconnectAfterActualChangeReportUnknownResult() async throws {
         for disconnect in [false, true] {
-            let (session, client, root) = try await connected()
+            let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let file = root.appendingPathComponent("nc2-permissions-delay")
             try Data([9]).write(to: file); XCTAssertEqual(chmod(file.path, 0o600), 0)
             let selected = try await item(client, file)
             let task = Task { try await client.setPermissions(selected, in: root.path, permissions: 0o644) }
-            try await wait { (try? self.mode(file)) == 0o644 }
+            try await eventually { (try? self.mode(file)) == 0o644 }
             if disconnect { session.disconnect() } else { client.cancel() }
             do { try await task.value; XCTFail("响应丢失不能显示成功") }
             catch { XCTAssertTrue(error.localizedDescription.contains("可能已生效")); XCTAssertTrue(error.localizedDescription.contains(file.path)) }
@@ -248,16 +218,16 @@ final class RemotePermissionsIntegrationTests: XCTestCase {
 
     @MainActor
     func testModelRejectsStaleConfirmationInvalidInputAndOtherOperations() async throws {
-        let (session, client, root) = try await connected()
-        let model = RemoteFilesModel()
+        let (session, client, root) = try await connectedSFTP()
+        let model = RemoteFilesModel(environment: makeTestEnvironment())
         defer { model.disconnect(); client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("model.txt")
         try Data([4]).write(to: file); XCTAssertEqual(chmod(file.path, 0o600), 0)
         model.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.path)
-        try await wait { model.canManageFiles }
+        try await eventually { model.canManageFiles }
         let selected = try XCTUnwrap(model.files.first { $0.name == "model.txt" })
         let oldRevision = model.locationRevision
-        model.refresh(); try await wait { model.canManageFiles }
+        model.refresh(); try await eventually { model.canManageFiles }
         for (directory, connection, revision) in [(root.path, model.connectionID, oldRevision),
                                                    (root.path + "/other", model.connectionID, model.locationRevision),
                                                    (root.path, UUID(), model.locationRevision)] {
@@ -273,22 +243,22 @@ final class RemotePermissionsIntegrationTests: XCTestCase {
         XCTAssertFalse(model.isManagingFiles); XCTAssertEqual(try mode(file), 0o600)
         TransferPathReservations.shared.release(id: otherOperation)
         model.setPermissions(selected, to: "640", expectedPath: root.path, connectionID: model.connectionID, revision: model.locationRevision)
-        try await wait { model.canManageFiles }
+        try await eventually { model.canManageFiles }
         XCTAssertNil(model.error); XCTAssertEqual(try mode(file), 0o640)
         XCTAssertEqual(model.files.first?.mode ?? 0, 0o100640)
     }
 
     @MainActor
     func testModelKeepsPermissionFailureVisibleAfterRefresh() async throws {
-        let (session, client, root) = try await connected()
-        let model = RemoteFilesModel()
+        let (session, client, root) = try await connectedSFTP()
+        let model = RemoteFilesModel(environment: makeTestEnvironment())
         defer { model.disconnect(); client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("nc2-permissions-denied")
         try Data([4]).write(to: file); XCTAssertEqual(chmod(file.path, 0o600), 0)
         model.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.path)
-        try await wait { model.canManageFiles }
+        try await eventually { model.canManageFiles }
         model.setPermissions(try XCTUnwrap(model.files.first), to: "644", expectedPath: root.path, connectionID: model.connectionID, revision: model.locationRevision)
-        try await wait { model.canManageFiles }
+        try await eventually { model.canManageFiles }
         XCTAssertNotNil(model.error); XCTAssertNil(model.message)
         XCTAssertTrue(model.error?.contains(file.path) == true)
         XCTAssertEqual(try mode(file), 0o600)

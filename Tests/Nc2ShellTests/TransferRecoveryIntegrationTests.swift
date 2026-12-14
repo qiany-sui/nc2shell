@@ -7,19 +7,14 @@ import Nc2ShellCore
 final class TransferRecoveryIntegrationTests: XCTestCase {
     @MainActor
     private func connected() async throws -> (TerminalSession, RemoteFilesModel, TransferRecoveryManager, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "续传验收", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, control in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: control))
-        }
+        let fixture = try loopbackFixture()
+        let profile = fixture.profile("续传验收")
+        let session = TerminalSession(profile: profile, environment: makeTestEnvironment(), argumentBuilder: fixture.arguments)
         session.start(); try await eventually { session.state == .connected }
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("recovery-app-\(UUID())")
         for name in ["local", "remote", "downloads"] { try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true) }
         let manager = TransferRecoveryManager(store: TransferRecoveryStore(directoryURL: root.appendingPathComponent("records")))
-        let model = RemoteFilesModel(conflictPresenter: { _, _, reply in reply(.skip, false); return {} })
-        model.configureRecovery(manager, profile: profile)
+        let model = RemoteFilesModel(environment: makeTestEnvironment(recovery: manager, serial: true), conflictPresenter: { _, _, reply in reply(.skip, false); return {} })
         model.connect(profile: profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.appendingPathComponent("remote").path)
         try await eventually { model.canTransfer }
         return (session, model, manager, root)
@@ -36,14 +31,15 @@ final class TransferRecoveryIntegrationTests: XCTestCase {
         model.upload([a, directory], expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
         let item = try XCTUnwrap(model.transferItems.first)
         model.pauseTransfer(item.id)
+        try await eventually { manager.records.count == 1 }
         let record = try XCTUnwrap(manager.records.first)
         XCTAssertEqual(record.roots.count, 2)
         XCTAssertThrowsError(try manager.acquire(record.id, profile: session.profile))
         model.disconnect()
         try await eventually { manager.activeIDs.isEmpty }
         let relaunched = TransferRecoveryManager(store: manager.store)
-        let restored = RemoteFilesModel(conflictPresenter: { _, _, reply in reply(.skip, false); return {} })
-        restored.configureRecovery(relaunched, profile: session.profile)
+        await relaunched.waitForUpdates()
+        let restored = RemoteFilesModel(environment: makeTestEnvironment(recovery: relaunched, serial: true), conflictPresenter: { _, _, reply in reply(.skip, false); return {} })
         restored.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.path)
         defer { restored.disconnect() }
         try await eventually { restored.canTransfer }
@@ -58,6 +54,16 @@ final class TransferRecoveryIntegrationTests: XCTestCase {
 
     @MainActor
     func testActiveUploadDisconnectThenNewSessionResumesPartialContent() async throws {
+        try await resumeAfterInterruption(clearHistory: true)
+    }
+
+    @MainActor
+    func testSuccessfulResumeWithFailureHistoryLeavesNoPendingWork() async throws {
+        try await resumeAfterInterruption(clearHistory: false)
+    }
+
+    @MainActor
+    private func resumeAfterInterruption(clearHistory: Bool) async throws {
         let (session, model, manager, root) = try await connected()
         defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("local/large.bin")
@@ -73,8 +79,10 @@ final class TransferRecoveryIntegrationTests: XCTestCase {
         try await eventually { stopped && manager.activeIDs.isEmpty }
         XCTAssertEqual(item.state, .failed)
         let record = try XCTUnwrap(manager.pendingRecords.first)
-        model.clearFinishedTransfers()
-        XCTAssertTrue(model.transferItems.isEmpty)
+        if clearHistory {
+            model.clearFinishedTransfers()
+            XCTAssertTrue(model.transferItems.isEmpty)
+        }
         XCTAssertEqual(manager.pendingRecords.map(\.id), [record.id])
         model.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.path)
         try await eventually { model.canTransfer }
@@ -82,6 +90,9 @@ final class TransferRecoveryIntegrationTests: XCTestCase {
         try await eventually { model.transferItems.last?.state == .completed }
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("remote/large.bin")), content)
         XCTAssertGreaterThan(try XCTUnwrap(model.transferItems.last).reusedBytes, 0)
+        XCTAssertEqual(model.transferItems.count, clearHistory ? 1 : 2)
+        XCTAssertTrue(manager.pendingRecords.isEmpty)
+        XCTAssertNil(WorkspaceTransferStatus(items: model.transferItems, pendingRecoveryIDs: []).label)
     }
 
     @MainActor
@@ -132,6 +143,7 @@ final class TransferRecoveryIntegrationTests: XCTestCase {
         let record = RecoverableTransfer(account: TransferRecoveryAccount(profile: session.profile), name: "a", direction: .upload,
                                         roots: [.init(localPath: source.path, remotePath: root.appendingPathComponent("remote/a.txt").path)])
         try manager.store.save(record); manager.refresh()
+        await manager.waitForUpdates()
         var changed = session.profile; changed.username = "other"
         model.disconnect()
         model.connect(profile: changed, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.path)
@@ -144,16 +156,9 @@ final class TransferRecoveryIntegrationTests: XCTestCase {
         let taskURL = manager.store.checkpointURL(for: record.id).deletingLastPathComponent().appendingPathComponent("task.json")
         try Data("broken".utf8).write(to: taskURL)
         model.upload([source], expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
+        try await eventually { manager.activeIDs.isEmpty && model.canTransfer && model.error != nil }
         XCTAssertTrue(model.transferItems.isEmpty)
         XCTAssertNotNil(model.error)
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("remote/a.txt").path))
-    }
-
-    @MainActor
-    private func eventually(timeout: TimeInterval = 15, _ condition: () -> Bool) async throws {
-        let end = Date().addingTimeInterval(timeout)
-        while !condition(), Date() < end { try await Task.sleep(nanoseconds: 20_000_000) }
-        XCTAssertTrue(condition(), "等待条件超时")
-        if !condition() { throw ProfileError("等待条件超时") }
     }
 }

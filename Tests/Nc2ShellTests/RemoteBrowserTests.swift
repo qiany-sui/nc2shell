@@ -4,6 +4,30 @@ import Nc2ShellCore
 
 final class RemoteBrowserTests: XCTestCase {
     @MainActor
+    func testSelectionNeverMigratesToAnotherUnicodeSpelling() {
+        let browser = RemoteBrowserState()
+        let file = RemoteFile(name: "caf\u{e9}", size: 3, mode: 0o100600)
+        XCTAssertTrue(browser.selectedFiles([file], selection: ["cafe\u{301}"]).isEmpty)
+        XCTAssertEqual(browser.selectedFiles([file], selection: [file.name]), [file])
+    }
+
+    @MainActor
+    func testCachedListRespectsByteSpellingAttributesAndFilterChanges() {
+        let browser = RemoteBrowserState()
+        let original = RemoteFile(name: "caf\u{e9}", size: 7, mode: 0o100600)
+        let equivalent = RemoteFile(name: "cafe\u{301}", size: 7, mode: 0o100600)
+        let updated = RemoteFile(name: equivalent.name, size: 1, mode: 0o100644, modifiedTime: 7)
+        XCTAssertEqual(browser.visibleFiles([original]), [original])
+        XCTAssertEqual(browser.visibleFiles([equivalent]), [equivalent])
+        XCTAssertEqual(browser.visibleFiles([updated]), [updated])
+        browser.query = "other"
+        XCTAssertEqual(browser.visibleFiles([updated]), [])
+        browser.query = ""
+        XCTAssertEqual(browser.visibleFiles([updated]), [updated])
+        XCTAssertTrue(browser.visibleFiles([]).isEmpty)
+    }
+
+    @MainActor
     func testHeaderSortSwitchesFieldThenDirectionWithoutChangingFilterOrSelection() {
         let browser = RemoteBrowserState()
         let files = [RemoteFile(name: "folder", size: 999, mode: 0o040755),

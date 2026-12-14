@@ -210,13 +210,4 @@ final class TransferConflictPresentationTests: XCTestCase {
         XCTAssertTrue(first.wasCancelledByUser)
         XCTAssertEqual(display.events, ["show first", "close first", "show next", "close next", "show first", "close first"])
     }
-
-    @MainActor
-    private func eventually(_ condition: () -> Bool) async throws {
-        for _ in 0..<200 {
-            if condition() { return }
-            try await Task.sleep(nanoseconds: 1_000_000)
-        }
-        throw NSError(domain: "ConflictPresentationTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "等待提示展示超时"])
-    }
 }

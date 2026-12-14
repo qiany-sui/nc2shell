@@ -14,7 +14,7 @@ final class ConflictMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testUploadAndDownloadReportBothFilesWithAndWithoutCheckpoint() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let local = try writeFile(root, "local/empty.bin", count: 0, time: 1_700_000_012.75)
         let remote = try writeFile(root, "remote/existing.bin", count: 9, time: 1_700_000_101)
@@ -38,7 +38,7 @@ final class ConflictMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testRemoteCopyAndMoveReportDistinctSourceAndDestinationAttributes() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try writeFile(root, "from/report.bin", count: 3, time: 1_700_000_201)
         let destination = try writeFile(root, "to/report.bin", count: 11, time: 1_700_000_309)
@@ -59,7 +59,7 @@ final class ConflictMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testUnknownRemoteAttributesStayMissingInBothDirections() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let local = try writeFile(root, "local/known.bin", count: 8, time: 1_700_000_410)
         let remote = try writeFile(root, "remote/unknown.bin", count: 4, time: 1_700_000_520)
@@ -80,7 +80,7 @@ final class ConflictMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testDirectoryAttributesAreOmittedWithoutHidingTheOtherFilesAttributes() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let directory = root.appendingPathComponent("local/directory")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -100,7 +100,7 @@ final class ConflictMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testLocalTimesOutsideSFTPRangeStayMissing() async throws {
-        let (session, client, root) = try await connected()
+        let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let remote = try writeFile(root, "remote/file.bin", count: 6, time: 1_700_000_733)
         for (name, time) in [("before-epoch", -0.25), ("after-maximum", 4_294_967_296.0)] {
@@ -109,33 +109,6 @@ final class ConflictMetadataIntegrationTests: XCTestCase {
                 source: local, destination: remote, sourceSize: 2, destinationSize: 6,
                 sourceTime: nil, destinationTime: 1_700_000_733))
             XCTAssertEqual(upload.skippedCount, 1)
-        }
-    }
-
-    @MainActor
-    private func connected() async throws -> (TerminalSession, SFTPClient, URL) {
-        guard let path = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else { throw XCTSkip("需要隔离 SSH 服务") }
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-        let profile = ConnectionProfile(name: "冲突元数据测试", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)
-        let session = TerminalSession(profile: profile, directoryBookmarks: makeTestDirectoryBookmarks()) { profile, controlPath in
-            ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null",
-             "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] +
-                (try SSHCommand.arguments(profile: profile, controlPath: controlPath))
-        }
-        session.start()
-        do {
-            for _ in 0..<150 {
-                if session.state == .connected { break }
-                try await Task.sleep(for: .milliseconds(100))
-            }
-            guard session.state == .connected else { throw SFTPError.message(session.statusText) }
-            let client = try SFTPClient(profile: profile, controlPath: XCTUnwrap(session.controlPath))
-            let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("conflict-metadata-\(UUID())")
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-            return (session, client, root)
-        } catch {
-            session.disconnect()
-            throw error
         }
     }
 

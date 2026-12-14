@@ -10,9 +10,9 @@ final class WorkspaceUIIntegrationTests: XCTestCase {
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             sessionFactory: { profile in TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { _, _ in throw ProfileError("布局测试不连接网络") } })
+                             sessionFactory: { profile, environment in TerminalSession(profile: profile, environment: environment) { _, _ in throw ProfileError("布局测试不连接网络") } })
         let first = model.connect(.init(name: "布局", host: "example.test"))
         let second = try XCTUnwrap(model.split()), workspaceID = try XCTUnwrap(model.selectedWorkspace?.id)
         let terminals = [first.terminal, second.terminal]
@@ -23,8 +23,8 @@ final class WorkspaceUIIntegrationTests: XCTestCase {
         window.makeKeyAndOrderFront(nil)
         defer { window.contentView = nil; window.close() }
         try await Task.sleep(nanoseconds: 200_000_000)
-        model.focus(second.id)
-        model.resizeSplit(workspaceID, fraction: 0.3)
+        model.workspace.focus(second.id)
+        model.workspace.resizeSplit(workspaceID, fraction: 0.3)
         try await Task.sleep(nanoseconds: 200_000_000)
         XCTAssertLessThan(first.terminal.frame.height, second.terminal.frame.height * 0.65)
         _ = model.split(.columns)
@@ -38,19 +38,14 @@ final class WorkspaceUIIntegrationTests: XCTestCase {
 
     @MainActor
     func testCollapsingFilesReturnsFocusAndPreservesTerminalAndPathDraft() async throws {
-        guard let fixturePath = ProcessInfo.processInfo.environment["NC2SHELL_TEST_FIXTURE"] else {
-            throw XCTSkip("需要隔离 SSH 服务")
-        }
         _ = NSApplication.shared
-        let fixture = try JSONDecoder().decode(SSHIntegrationTests.Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: fixturePath)))
+        let fixture = try loopbackFixture()
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("ui-focus-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
-        let model = AppModel(store: ConnectionStore(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json"))) { profile in
-            TerminalSession(profile: profile, directoryBookmarks: self.makeTestDirectoryBookmarks()) { profile, socket in
-                ["-F", "/dev/null", "-o", "UserKnownHostsFile=\(fixture.knownHosts)", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: socket))
-            }
+        let model = makeTestApp(store: ConnectionStore(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json"))) { profile, environment in
+            TerminalSession(profile: profile, environment: environment, argumentBuilder: fixture.arguments)
         }
         let session = model.connect(ConnectionProfile(name: "UI", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key))
         defer { session.disconnect() }
@@ -156,9 +151,8 @@ final class WorkspaceUIIntegrationTests: XCTestCase {
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let model = AppModel(store: .init(fileURL: root.appendingPathComponent("connections.json")),
-                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
-                             sessionFactory: { TerminalSession(profile: $0, directoryBookmarks: self.makeTestDirectoryBookmarks()) })
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                             settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
         let session = model.connect(ConnectionProfile(name: "UI", host: "unused.test", identityFile: "/nonexistent/nc2shell-ui-key"))
         let host = NSHostingView(rootView: ContentView(model: model))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 650), styleMask: [.titled], backing: .buffered, defer: false)
@@ -166,25 +160,29 @@ final class WorkspaceUIIntegrationTests: XCTestCase {
         window.contentView = host
         window.makeKeyAndOrderFront(nil)
         defer { window.contentView = nil; window.close() }
-        try await Task.sleep(nanoseconds: 150_000_000)
+        try await eventually(timeout: 3) {
+            window.firstResponder === session.terminal && self.fields(host).contains { $0.placeholderString == "搜索连接" }
+        }
         let other = try XCTUnwrap(fields(host).first { $0.placeholderString == "搜索连接" })
         for _ in 0..<2 {
             XCTAssertTrue(window.makeFirstResponder(other))
-            try await Task.sleep(nanoseconds: 50_000_000)
-            session.showFind()
-            try await Task.sleep(nanoseconds: 150_000_000)
+            try await eventually(timeout: 3) { other.currentEditor() != nil }
+            session.adapter.showFind()
+            try await eventually(timeout: 3) {
+                self.fields(host).first { $0.placeholderString == "搜索输出" }?.currentEditor() != nil
+            }
             let find = try XCTUnwrap(fields(host).first { $0.placeholderString == "搜索输出" })
             let editor = try XCTUnwrap(find.currentEditor() as? NSTextView, "首次打开查找必须从其他输入框接管焦点")
             editor.selectAll(nil)
             editor.insertText("find-only", replacementRange: NSRange(location: NSNotFound, length: 0))
-            XCTAssertEqual(session.searchText, "find-only")
+            XCTAssertEqual(session.adapter.searchText, "find-only")
             XCTAssertEqual(other.stringValue, "")
             let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                                                        windowNumber: window.windowNumber, context: nil,
                                                        characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
             window.sendEvent(escape)
-            try await Task.sleep(nanoseconds: 150_000_000)
-            XCTAssertFalse(session.searchVisible)
+            try await eventually(timeout: 3) { !session.adapter.searchVisible && window.firstResponder === session.terminal }
+            XCTAssertFalse(session.adapter.searchVisible)
             XCTAssertTrue(window.firstResponder === session.terminal)
         }
     }
