@@ -61,12 +61,14 @@ final class TransferCleanupIntegrationTests: XCTestCase {
     }
 
     func testCleanupFailureAtEachMetadataRemovalCanBeRecoveredAfterRestart() async throws {
-        for failingFile in ["task.json", "checkpoint.json"] {
+        for failingFile in ["task.json", "log", "checkpoint.json"] {
             let (session, client, root) = try await connectedSFTP()
             defer { client.cancel(); session.disconnect() }
             let records = root.appendingPathComponent("records")
             let store = TransferRecoveryStore(directoryURL: records) { url in
-                if url.lastPathComponent == failingFile { throw CocoaError(.fileWriteNoPermission) }
+                if url.lastPathComponent == failingFile || (failingFile == "log" && url.pathExtension == "log") {
+                    throw CocoaError(.fileWriteNoPermission)
+                }
                 try FileManager.default.removeItem(at: url)
             }
             let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
@@ -115,10 +117,13 @@ final class TransferCleanupIntegrationTests: XCTestCase {
                 XCTAssertTrue(controller.error?.contains("清理本地恢复资料") == true)
                 let candidates = try await restarted.orphanedMetadata()
                 XCTAssertEqual(candidates.map(\.id), [task.id])
+                XCTAssertEqual(candidates.first?.details.count, failingFile == "log" ? 2 : 1)
                 try await restarted.removeOrphanedMetadata(candidates)
             }
             XCTAssertTrue(try store.load().isEmpty)
             XCTAssertFalse(FileManager.default.fileExists(atPath: cp.fileURL.path))
+            let remaining = try FileManager.default.contentsOfDirectory(atPath: cp.fileURL.deletingLastPathComponent().path)
+            XCTAssertFalse(remaining.contains { $0.hasSuffix(".log") })
             XCTAssertEqual(try Data(contentsOf: source), data)
             XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
         }

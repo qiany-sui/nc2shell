@@ -189,7 +189,7 @@ final class TransferRecoveryStoreTests: XCTestCase {
     }
 
     private func taskURL(_ id: UUID, in root: URL) -> URL {
-        root.appendingPathComponent(id.uuidString).appendingPathComponent("task.json")
+        TransferRecoveryStore(directoryURL: root).checkpointURL(for: id).deletingLastPathComponent().appendingPathComponent("task.json")
     }
 
     private func temporaryDirectory() -> URL {

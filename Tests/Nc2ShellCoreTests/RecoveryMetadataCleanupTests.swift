@@ -12,10 +12,13 @@ final class RecoveryMetadataCleanupTests: XCTestCase {
                 switch state {
                 case "missing": try FileManager.default.removeItem(at: checkpoint.fileURL)
                 case "unconfirmed": break
-                case "anotherTask": try checkpoint.markCleanupStarted(.init(taskID: UUID(), items: []))
-                default:
-                    try checkpoint.markCleanupStarted(.init(taskID: task.id, items: []))
+                case "anotherTask":
                     try checkpoint.begin()
+                    XCTAssertThrowsError(try checkpoint.markCleanupStarted(.init(taskID: UUID(), items: [])))
+                    checkpoint.end()
+                default:
+                    try checkpoint.begin()
+                    try checkpoint.markCleanupStarted(.init(taskID: task.id, items: []))
                 }
                 defer { if state == "locked" { checkpoint.end() } }
                 let before = try? Data(contentsOf: checkpoint.fileURL)
@@ -30,7 +33,9 @@ final class RecoveryMetadataCleanupTests: XCTestCase {
         try fixture { store, task in
             let checkpoint = try store.checkpoint(for: task)
             let marked = try store.markCleanupStarted(task.id, expected: task)
+            try checkpoint.begin()
             try checkpoint.markCleanupStarted(.init(taskID: task.id, items: []))
+            checkpoint.end()
             // 即便外部写回的 JSON 能解码为同一任务，收尾也不能替换本次执行时的证据。
             let changed = try Data(contentsOf: checkpoint.fileURL) + Data("\n".utf8)
             try changed.write(to: checkpoint.fileURL, options: .atomic)
@@ -41,7 +46,7 @@ final class RecoveryMetadataCleanupTests: XCTestCase {
     }
 
     func testOrphanPreviewAndRemovalPreserveLockDirectoryAndUserFiles() throws {
-        try fixture { store, task in
+        try fixture(legacy: true) { store, task in
             let checkpoint = store.checkpointURL(for: task.id)
             try Data("retained checkpoint".utf8).write(to: checkpoint)
             XCTAssertTrue(try store.orphanedMetadata().isEmpty)
@@ -62,7 +67,6 @@ final class RecoveryMetadataCleanupTests: XCTestCase {
         for change in ["content", "task", "checkpointLock", "metadataLock", "symlink"] {
             try fixture { store, task in
                 let checkpoint = store.checkpointURL(for: task.id)
-                try Data("before".utf8).write(to: checkpoint)
                 try store.remove(task.id)
                 let candidate = try XCTUnwrap(store.orphanedMetadata().first)
                 var fd: Int32 = -1
@@ -109,12 +113,17 @@ final class RecoveryMetadataCleanupTests: XCTestCase {
         }
     }
 
-    private func fixture(_ body: (TransferRecoveryStore, RecoverableTransfer) throws -> Void) throws {
+    private func fixture(legacy: Bool = false, _ body: (TransferRecoveryStore, RecoverableTransfer) throws -> Void) throws {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("metadata-cleanup-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = TransferRecoveryStore(directoryURL: root)
-        let task = RecoverableTransfer(account: .init(profile: .init(name: "test", host: "example.test")), name: "test", direction: .upload,
+        var task = RecoverableTransfer(account: .init(profile: .init(name: "test", host: "example.test")), name: "test", direction: .upload,
                                       roots: [.init(localPath: "/local/file", remotePath: "/remote/file")])
+        if legacy {
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(task)) as? [String: Any])
+            json.removeValue(forKey: "checkpointFormat")
+            task = try JSONDecoder().decode(RecoverableTransfer.self, from: JSONSerialization.data(withJSONObject: json))
+        }
         try store.save(task)
         try body(store, task)
     }

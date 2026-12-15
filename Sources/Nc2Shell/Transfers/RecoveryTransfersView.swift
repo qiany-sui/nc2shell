@@ -116,9 +116,9 @@ struct RecoveryTransfersView: View {
                         Text(pathDescription(root, direction: record.direction)).textSelection(.enabled)
                     }
                     Text("创建时间：\(record.createdAt.formatted(date: .abbreviated, time: .shortened))")
-                    Text("恢复资料：\(recovery.store.checkpointURL(for: record.id).path)").textSelection(.enabled)
+                    Text("恢复资料：\(recovery.store.checkpointURL(for: record).path)").textSelection(.enabled)
                     Button("在 Finder 中查看恢复资料") {
-                        NSWorkspace.shared.open(recovery.store.checkpointURL(for: record.id).deletingLastPathComponent())
+                        NSWorkspace.shared.open(recovery.store.checkpointURL(for: record).deletingLastPathComponent())
                     }
                 }.font(.caption).foregroundStyle(.secondary).padding(.top, 4)
             }.font(.caption)

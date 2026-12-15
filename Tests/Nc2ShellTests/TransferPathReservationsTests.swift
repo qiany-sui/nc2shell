@@ -176,4 +176,19 @@ final class TransferPathReservationsTests: XCTestCase {
             XCTAssertThrowsError(try scopes("/local/a", path, upload: true))
         }
     }
+
+    @MainActor
+    func testCombinedWaitingScopesKeepReadSharingAndAllWriteBoundaries() throws {
+        var earlier = try scopes("/local/shared", "/remote/a/file.txt", upload: true)
+        earlier.formUnion(try scopes("/local/download", "/remote/b/tree", upload: false))
+        earlier.formUnion(try scopes("/local/source", "/remote/waiting", upload: true))
+        XCTAssertFalse(earlier.conflicts(with: try scopes("/local/shared", "/remote/free", upload: true)))
+        XCTAssertFalse(earlier.conflicts(with: try scopes("/local/free", "/remote/b/tree", upload: false)))
+        XCTAssertTrue(earlier.conflicts(with: try scopes("/local/shared/sub", "/remote/other", upload: false)))
+        XCTAssertTrue(earlier.conflicts(with: try scopes("/local/source", "/remote/b", upload: true)))
+        XCTAssertTrue(earlier.conflicts(with: try scopes("/local/download", "/remote/free", upload: true)))
+        XCTAssertTrue(earlier.conflicts(with: try scopes("/local/file", "/remote/a/file (2).txt", upload: true)))
+        XCTAssertTrue(earlier.conflicts(with: try scopes("/local/file", "/remote/waiting/child", upload: true)))
+        XCTAssertTrue(earlier.conflicts(with: try scopes("/local/file", "/remote/a/.nc2shell-upload-test", upload: true)))
+    }
 }

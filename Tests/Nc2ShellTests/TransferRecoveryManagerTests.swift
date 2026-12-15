@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 import Nc2ShellCore
 @testable import Nc2Shell
 
@@ -69,9 +70,10 @@ final class TransferRecoveryManagerTests: XCTestCase {
             var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: descriptor)) as? [String: Any])
             XCTAssertEqual(json["requiresCheckpoint"] as? Bool, true)
             let cp = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
-            XCTAssertEqual(cp["version"] as? Int, attributes.isEnabled ? 3 : 1)
-            XCTAssertEqual((cp["roots"] as? [String: Any])?.count, 0)
-            XCTAssertEqual((cp["records"] as? [String: Any])?.count, 0)
+            XCTAssertEqual(json["checkpointFormat"] as? Int, 4)
+            XCTAssertEqual(cp["version"] as? Int, 4)
+            XCTAssertEqual(cp["sequence"] as? Int, 0)
+            XCTAssertEqual(try store.checkpoint(for: task).attributes, attributes)
             try FileManager.default.removeItem(at: file)
             let restarted = TransferRecoveryManager(store: store)
             await restarted.waitForUpdates()
@@ -80,18 +82,25 @@ final class TransferRecoveryManagerTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
             XCTAssertThrowsError(try store.save(task))
             XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            // 用独立的历史目录模拟尚未开始的旧版任务。v4 缺字段不能降级。
+            let oldID = UUID()
+            let old = store.directoryURL.appendingPathComponent(oldID.uuidString)
+            try FileManager.default.createDirectory(at: old, withIntermediateDirectories: false)
+            json["id"] = oldID.uuidString
             json.removeValue(forKey: "requiresCheckpoint")
-            try JSONSerialization.data(withJSONObject: json).write(to: descriptor)
+            json.removeValue(forKey: "checkpointFormat")
+            try JSONSerialization.data(withJSONObject: json).write(to: old.appendingPathComponent("task.json"))
+            let oldFile = old.appendingPathComponent("checkpoint.json")
             let legacy = TransferRecoveryManager(store: store)
             await legacy.waitForUpdates()
             if attributes.isEnabled {
-                await assertRejected { try await legacy.acquire(task.id, profile: profile).ready() }
-                XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+                await assertRejected { try await legacy.acquire(oldID, profile: profile).ready() }
+                XCTAssertFalse(FileManager.default.fileExists(atPath: oldFile.path))
             } else {
-                let recovered = try legacy.acquire(task.id, profile: profile)
+                let recovered = try legacy.acquire(oldID, profile: profile)
                 let paths = task.roots.map { TransferCheckpoint.canonicalLocal($0.localPath) }
                 _ = try await legacy.checkpoint(recovered, binding: paths)
-                let initial = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+                let initial = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: oldFile)) as? [String: Any])
                 XCTAssertEqual(initial["version"] as? Int, 1)
                 XCTAssertEqual((initial["roots"] as? [String: Any])?.count, 1)
                 await legacy.finish(recovered, completed: false)
@@ -103,7 +112,7 @@ final class TransferRecoveryManagerTests: XCTestCase {
     func testRegistrationStopsBeforeTaskPublicationWhenCheckpointCannotBeCreated() async throws {
         let (root, store, _, record) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
-        let file = store.checkpointURL(for: record.id)
+        let file = store.checkpointURL(for: record)
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
         let manager = TransferRecoveryManager(store: store)
         await manager.waitForUpdates()
@@ -338,7 +347,7 @@ final class TransferRecoveryManagerTests: XCTestCase {
         let (root, store, profile, record) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         try store.save(record)
-        let url = store.directoryURL.appendingPathComponent(record.id.uuidString).appendingPathComponent("task.json")
+        let url = store.checkpointURL(for: record.id).deletingLastPathComponent().appendingPathComponent("task.json")
         try Data("broken".utf8).write(to: url)
         let manager = TransferRecoveryManager(store: store)
         await manager.waitForUpdates()
@@ -366,5 +375,82 @@ final class TransferRecoveryManagerTests: XCTestCase {
         XCTAssertTrue(manager.pendingRecords.isEmpty)
         XCTAssertEqual(try String(contentsOf: source), "source")
         XCTAssertEqual(try String(contentsOf: checkpoint), "checkpoint")
+    }
+
+    @MainActor
+    func testAdjacentRegistrationsPublishOnceAndRespectAcquireAndRefreshOrder() async throws {
+        let (root, store, profile, existing) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try store.register(existing)
+        let manager = TransferRecoveryManager(store: store)
+        await manager.waitForUpdates()
+        var sizes: [Int] = []
+        let observation = manager.$records.dropFirst().sink { sizes.append($0.count) }
+        defer { observation.cancel() }
+        func submit(_ name: String) throws -> TransferRecoveryTicket {
+            try manager.register(.init(account: existing.account, name: name, direction: .upload, roots: existing.roots))
+        }
+        let a = try submit("a"), b = try submit("b")
+        XCTAssertThrowsError(try manager.register(a.record))
+        let acquired = try manager.acquire(existing.id, profile: profile)
+        let c = try submit("c"), d = try submit("d")
+        manager.refresh()
+        let e = try submit("e"), f = try submit("f")
+        let cancel = Task { await manager.finish(c, completed: false) }
+        for ticket in [f, e, d, acquired, b, a] { try await ticket.ready() }
+        await cancel.value
+        XCTAssertEqual(sizes, [3, 5, 7])
+        XCTAssertEqual(manager.records, try store.load())
+        XCTAssertEqual(manager.pendingRecords, [c.record])
+        XCTAssertEqual(manager.activeIDs.count, 6)
+        await assertRejected { try await c.ready() }
+        for ticket in [a, b, acquired, d, e, f] { await manager.finish(ticket, completed: false) }
+        XCTAssertTrue(manager.activeIDs.isEmpty)
+    }
+
+    @MainActor
+    func testOneFailedCheckpointDoesNotLoseItsRegistrationNeighbors() async throws {
+        let (root, store, _, blocked) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = store.checkpointURL(for: blocked)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        let manager = TransferRecoveryManager(store: store)
+        await manager.waitForUpdates()
+        let before = try manager.register(.init(account: blocked.account, name: "before", direction: .upload, roots: blocked.roots))
+        let failure = try manager.register(blocked)
+        let after = try manager.register(.init(account: blocked.account, name: "after", direction: .upload, roots: blocked.roots))
+        try await before.ready()
+        await assertRejected { try await failure.ready() }
+        try await after.ready()
+        XCTAssertEqual(manager.activeIDs, [before.record.id, after.record.id])
+        XCTAssertEqual(manager.records, try store.load())
+        XCTAssertNil(try store.load(id: blocked.id))
+        XCTAssertNil(manager.error)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        for ticket in [before, after] { await manager.finish(ticket, completed: false) }
+        XCTAssertTrue(manager.activeIDs.isEmpty)
+    }
+
+    @MainActor
+    func testChangedKnownDescriptorStopsEntireBurstAndReleasesEveryClaim() async throws {
+        let (root, store, _, original) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try store.save(original)
+        let manager = TransferRecoveryManager(store: store)
+        await manager.waitForUpdates()
+        let tickets = try (0..<4).map {
+            try manager.register(.init(account: original.account, name: "new-\($0)", direction: .upload, roots: original.roots))
+        }
+        let replacement = RecoverableTransfer(id: original.id, account: original.account, name: "other", direction: .upload, roots: original.roots)
+        try store.save(replacement)
+        for ticket in tickets { await assertRejected { try await ticket.ready() } }
+        await manager.waitForUpdates()
+        XCTAssertTrue(manager.activeIDs.isEmpty)
+        XCTAssertEqual(try store.load(), [replacement])
+        XCTAssertEqual(manager.records, [replacement])
+        XCTAssertNotNil(manager.error)
+        manager.refresh()
+        await manager.waitForUpdates()
+        XCTAssertNil(manager.error)
     }
 }

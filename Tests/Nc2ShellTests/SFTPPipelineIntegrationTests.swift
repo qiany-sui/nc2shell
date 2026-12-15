@@ -124,7 +124,7 @@ final class SFTPPipelineIntegrationTests: XCTestCase {
 
     @MainActor
     func testReorderedCancellationCheckpointsOnlyContiguousConfirmedPrefixAndResumes() async throws {
-        for upload in [true, false] {
+        for (upload, registered) in [(true, false), (false, false), (true, true), (false, true)] {
             let (session, root) = try await connected()
             defer { session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let client = try SFTPClient(profile: session.profile, controlPath: XCTUnwrap(session.controlPath))
@@ -133,8 +133,17 @@ final class SFTPPipelineIntegrationTests: XCTestCase {
             let data = Data((0..<700_019).map { UInt8($0 % 241) })
             try data.write(to: source)
             try configure(root, ["reorder": true])
-            let checkpointURL = root.appendingPathComponent("checkpoint.json")
-            let checkpoint = try TransferCheckpoint(fileURL: checkpointURL)
+            let checkpoint: TransferCheckpoint
+            if registered {
+                let store = TransferRecoveryStore(directoryURL: root.appendingPathComponent("records"))
+                let task = RecoverableTransfer(account: .init(profile: session.profile), name: "乱序", direction: upload ? .upload : .download,
+                                               roots: [.init(localPath: upload ? source.path : target.path, remotePath: upload ? target.path : source.path)])
+                try store.register(task)
+                checkpoint = try store.checkpoint(for: task)
+            } else {
+                checkpoint = try TransferCheckpoint(fileURL: root.appendingPathComponent("checkpoint.json"))
+            }
+            let checkpointURL = checkpoint.fileURL
             let progress: SFTPClient.Progress = { bytes in if bytes == 65536 { client.cancel() } }
             do {
                 if upload { _ = try await client.upload(local: source, remote: target.path, resolveConflict: { _ in .cancel }, checkpoint: checkpoint, progress: progress) }

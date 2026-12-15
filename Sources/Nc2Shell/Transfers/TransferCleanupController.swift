@@ -76,7 +76,11 @@ final class TransferCleanupController: ObservableObject {
                 try await operation.client.executeCleanup(task: ticket.record, checkpoint: checkpoint, expectedPlan: plan)
                 guard !operation.cancelled else { throw CancellationError() }
                 try await ticket.manager.completeCleanup(ticket, marked: marked, checkpoint: checkpoint)
-                phase = .done; release(operation)
+                if let log = checkpoint.retainedLog {
+                    error = "半成品已清理，已保留未清理的旧检查点日志：\(log.path)"
+                    phase = .checkpointRetained
+                } else { phase = .done }
+                release(operation)
             } catch let warning as TransferRecoveryStore.CheckpointRetained {
                 error = "\(warning.localizedDescription)\n请在“传输管理”中选择“清理本地恢复资料…”，核对后移除检查点。"
                 phase = .checkpointRetained; release(operation)

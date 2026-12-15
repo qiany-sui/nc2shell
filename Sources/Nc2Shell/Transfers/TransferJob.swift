@@ -72,6 +72,7 @@ final class TransferJob {
     let conflicts: TransferConflictPrompt
     var client: SFTPClient?
     private(set) var cancelRequested = false
+    private(set) var retainedLog: URL?
     private var record: RecoverableTransfer { request.ticket.record }
 
     init(request: TransferRequest, directory: RemoteBrowserModel, batch: RemoteDownloadBatch?) {
@@ -118,6 +119,7 @@ final class TransferJob {
     func transfer(_ client: SFTPClient, paths: TransferPaths, requireCurrent: () throws -> Void,
                   onPosition: () -> Void) async throws -> TransferResult {
         let checkpoint = try await request.ticket.manager.checkpoint(request.ticket, binding: paths.localPaths) { [progress] in progress.reuse($0) }
+        defer { retainedLog = checkpoint.retainedLog }
         defer { progress.flush() }
         var completed: UInt64 = 0, skipped = 0
         for (index, root) in record.roots.enumerated() {

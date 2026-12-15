@@ -14,6 +14,14 @@ final class TransferScheduler: ObservableObject {
     private var active: [UUID: TransferJob] = [:]
     private var lastBytes: UInt64 = 0
 
+    // 新的路径准备完成或新增预约都不会使旧冲突消失。只有释放预约或改变等待顺序才需要重新扫描。
+    private struct BlockedPrefix {
+        let releaseRevision: UInt64
+        var count = 0
+        var scopes = TransferPathReservations.ScopeSet([])
+    }
+    private var blocked = BlockedPrefix(releaseRevision: 0)
+
     private var starting: TransferJob? {
         guard let first = waiting.first, first.item.isEstimating else { return nil }
         return first
@@ -131,22 +139,40 @@ final class TransferScheduler: ObservableObject {
         let failure = SFTPError.message("连接已断开，队列已停止；重新连接后请重新添加任务。")
         let queued = waiting, running = active
         waiting.removeAll(); active.removeAll()
+        resetBlockedPrefix()
         if !running.isEmpty { directory.error = "传输已中断，正在确认未完成文件的位置…" }
         for job in queued { finishWaiting(job, error: failure) }
         for job in running.values { job.cancel(failure, byUser: false) }
     }
 
+    private func resetBlockedPrefix() {
+        blocked = BlockedPrefix(releaseRevision: reservations.releaseRevision)
+    }
+
     private func startNext() {
+        let limit = settings.preferences.maxConcurrentTransfers
+        if blocked.releaseRevision != reservations.releaseRevision || limit == 1 { resetBlockedPrefix() }
+        guard !reservations.isExclusive else { return }
         while let makeClient = directory.makeClient, !directory.isManagingFiles,
-              active.count < settings.preferences.maxConcurrentTransfers, let job = waiting.first, let paths = job.paths {
+              active.count < limit, blocked.count < waiting.count {
+            let index = blocked.count
+            let job = waiting[index]
+            guard let paths = job.paths else { return }
             let item = job.item, id = item.id
             guard item.connectionID == directory.connectionID else {
-                waiting.removeFirst()
+                waiting.remove(at: index)
                 finishWaiting(job, error: SFTPError.message("连接已变化，请重新添加任务。"))
                 continue
             }
-            guard !job.pausedInQueue, reservations.acquire(id: id, scopes: paths.scopes) else { return }
-            waiting.removeFirst()
+            guard !job.pausedInQueue else { return }
+            // 前面的任务可能还要写另一个目标。即使那个目标现在空闲，也要保留原来的读写顺序。
+            if blocked.scopes.conflicts(with: paths.scopes) || !reservations.acquire(id: id, scopes: paths.scopes) {
+                guard limit > 1, item.state != .paused, !paths.scopes.isEmpty else { return }
+                blocked.scopes.formUnion(paths.scopes)
+                blocked.count += 1
+                continue
+            }
+            waiting.remove(at: index)
             active[id] = job
             if item.state != .paused { item.state = .running }
             item.isEstimating = true; item.resetSpeed()
@@ -232,6 +258,9 @@ final class TransferScheduler: ObservableObject {
         let cancelled = job.cancelRequested || job.conflicts.wasCancelledByUser
         item.state = error == nil ? .completed : cancelled ? .cancelled : .failed
         item.detail = error?.localizedDescription ?? detail
+        if let log = job.retainedLog {
+            item.detail = [item.detail, "已保留未清理的旧检查点日志：\(log.path)"].compactMap { $0 }.joined(separator: "\n")
+        }
         item.isEstimating = false; item.isWaitingForConflict = false; item.resetSpeed()
     }
 
@@ -240,6 +269,7 @@ final class TransferScheduler: ObservableObject {
               job.item.state == .running || job.item.state == .queued else { return }
         // 已轮到准备的任务暂停时仍占一个并发位置，真正排队中的暂停项不能提前创建通道。
         if let index = waiting.firstIndex(where: { $0 === job }) {
+            if index < blocked.count { resetBlockedPrefix() }
             job.pausedInQueue = job.paths != nil || active.count + index >= settings.preferences.maxConcurrentTransfers
         }
         job.item.state = .paused; job.item.resetSpeed()
@@ -259,6 +289,7 @@ final class TransferScheduler: ObservableObject {
         if let job = active[id] {
             job.cancel(SFTPError.message("已取消本批下载，已完成的文件保留。"), byUser: true)
         } else if let index = waiting.firstIndex(where: { $0.item.id == id }) {
+            if index < blocked.count { resetBlockedPrefix() }
             let job = waiting.remove(at: index)
             let failure = SFTPError.message("已取消等待中的任务。")
             job.cancel(failure, byUser: true)

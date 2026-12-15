@@ -10,6 +10,8 @@ public final class TransferCheckpoint: @unchecked Sendable {
     private var fileLock: StorageFileLock?
     private var original: Data?
     private var document = Document()
+    private var journal: Journal?
+    package private(set) var retainedLog: URL?
     private var requestedAttributes: TransferAttributeOptions?
 
     struct Snapshot: Codable, Equatable {
@@ -100,14 +102,14 @@ public final class TransferCheckpoint: @unchecked Sendable {
         static func join(_ path: String, _ name: String) -> String { path == "/" ? "/" + name : path + "/" + name }
     }
 
-    // 检查点写入仍按每个已确认块串行执行，沿用原有 JSON 编码和原子替换策略。
+    // v1–v3 原地写回，只有新登记的 v4 任务使用增量存储。
     private let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return encoder
     }()
 
-    private struct Document: Codable {
+    struct Document: Codable {
         var version = 1
         var records: [String: Record] = [:]
         var roots: [String: [String]] = [:]
@@ -134,17 +136,19 @@ public final class TransferCheckpoint: @unchecked Sendable {
         }
     }
 
-    static func prepare(fileURL: URL, attributes: TransferAttributeOptions) throws {
+    static func prepare(fileURL: URL, attributes: TransferAttributeOptions, journalID: UUID? = nil) throws {
         let checkpoint = try TransferCheckpoint(fileURL: fileURL)
         try checkpoint.begin(); defer { checkpoint.end() }
         guard checkpoint.original == nil else { throw SFTPError.message("同名检查点已存在，不能覆盖。") }
         var initial = Document()
         if attributes.isEnabled { initial.version = 3; initial.attributes = attributes }
+        if let journalID { checkpoint.journal = Journal(fileURL: checkpoint.fileURL, taskID: journalID) }
         try checkpoint.persist(initial)
     }
 
     func validate(for task: RecoverableTransfer) throws {
         try task.validateCheckpointPresence(original != nil)
+        guard journal?.taskID == (task.checkpointFormat == 4 ? task.id : nil) else { throw Journal.invalid }
         guard task.attributes == attributes else { throw SFTPError.message("传输属性选项与检查点不匹配。") }
         requestedAttributes = task.attributes
     }
@@ -161,9 +165,14 @@ public final class TransferCheckpoint: @unchecked Sendable {
             fileLock = try StorageFileLock(fileURL.appendingPathExtension("lock"), protecting: "恢复资料")
             if requiringUnchanged {
                 // 收尾时只接受刚才实际执行过的那份资料，不能重新载入另一份删除意图。
-                guard try readData() == original else { throw SFTPError.message("清理期间检查点已变化，请重新检查。") }
+                try verifyUnchanged()
             } else { try reload() }
         } catch { end(); throw error }
+    }
+
+    func verifyUnchanged() throws {
+        guard try readData() == original else { throw SFTPError.message("检查点已变化，请重新检查。") }
+        try journal?.verify(full: true)
     }
 
     func end() {
@@ -190,17 +199,20 @@ public final class TransferCheckpoint: @unchecked Sendable {
         var updated = document
         if updated.metadataProgress == nil { updated.metadataProgress = [:] }
         updated.metadataProgress?[root] = progress
-        try persist(updated)
+        let previous = metadataProgress(for: root)
+        try persist(updated, change: .metadata(root, progress.filter { previous?[$0.key] != $0.value }))
     }
 
     func markCleanupStarted(_ plan: TransferCleanupPlan) throws {
+        if let journal, journal.taskID != plan.taskID { throw Journal.invalid }
         if let existing = document.cleanupPlan {
             guard existing == plan else { throw SFTPError.message("清理清单已变化，不能覆盖原始删除意图。") }
+            try verifyUnchanged()
             return
         }
         // 旧版本只接受 v1，避免它忽略新字段后把已放弃任务当作普通续传。
         var updated = document; updated.version = attributes.isEnabled ? 3 : 2; updated.cleanupPlan = plan
-        try persist(updated)
+        try persist(updated, change: .cleanup(plan))
     }
 
     func requireResumable() throws {
@@ -209,6 +221,7 @@ public final class TransferCheckpoint: @unchecked Sendable {
     }
 
     func cleanupRoots(for task: RecoverableTransfer) throws -> [Record] {
+        if let journal, journal.taskID != task.id { throw Journal.invalid }
         guard attributes == task.attributes else { throw SFTPError.message("清理任务的属性选项与检查点不匹配。") }
         let upload = task.direction == .upload
         var roots: [Record] = [], rootKeys = Set<String>(), visited = Set<String>()
@@ -276,6 +289,7 @@ public final class TransferCheckpoint: @unchecked Sendable {
     package func bindRoots(for task: RecoverableTransfer, localPaths: [String]) throws {
         try begin(); defer { end() }
         try requireResumable()
+        if let journal, journal.taskID != task.id { throw Journal.invalid }
         let upload = task.direction == .upload
         guard task.roots.count == localPaths.count else { throw SFTPError.message("续传任务与本地路径数量不一致。") }
         var updated = document
@@ -287,14 +301,19 @@ public final class TransferCheckpoint: @unchecked Sendable {
                          upload: upload, resolvedSource: upload ? local : root.remotePath,
                          resolvedTarget: upload ? root.remotePath : local, in: &updated)
         }
-        if updated.roots.count != document.roots.count { try persist(updated) }
+        if updated.roots.count != document.roots.count {
+            try persist(updated, change: .roots(updated.roots.filter { document.roots[$0.key] == nil }))
+        }
     }
 
     func bindRoot(source: String, requested: String, upload: Bool, resolvedSource: String, resolvedTarget: String) throws {
         var updated = document
         try bindRoot(source: source, requested: requested, upload: upload, resolvedSource: resolvedSource,
                      resolvedTarget: resolvedTarget, in: &updated)
-        if updated.roots.count != document.roots.count { try persist(updated) }
+        if updated.roots.count != document.roots.count {
+            let key = Self.key(upload: upload, source: source, requested: requested)
+            try persist(updated, change: .roots([key: [resolvedSource, resolvedTarget]]))
+        }
     }
 
     private func bindRoot(source: String, requested: String, upload: Bool, resolvedSource: String,
@@ -314,17 +333,58 @@ public final class TransferCheckpoint: @unchecked Sendable {
         guard document.records[key] == nil || document.records[path: key] != nil else {
             throw SFTPError.message("检查点中存在不同字节拼写的同形路径，不能覆盖原记录。")
         }
-        var updated = document
-        updated.records[key] = record
-        try persist(updated)
+        guard journal != nil else {
+            var updated = document
+            updated.records[key] = record
+            try persist(updated)
+            return
+        }
+        let change: Change
+        var next = record
+        if var saved = document.records[key] {
+            let update = RecordUpdate(record)
+            try update.apply(to: &saved)
+            next = saved
+            change = .update(update)
+        } else {
+            guard record.id == identifier(for: key),
+                  key.utf8.elementsEqual(Self.key(upload: record.upload, source: record.source, requested: record.requested).utf8) else {
+                throw Journal.invalid
+            }
+            try record.validateInitialState()
+            change = .create(record)
+        }
+        // 只有合并快照时才复制整张表。普通过程在清单发布后只改一个条目。
+        try writeJournal(change) {
+            var snapshot = document
+            snapshot.records[key] = next
+            return snapshot
+        }
+        document.records[key] = next
     }
 
-    private func persist(_ updated: Document) throws {
+    private func writeJournal(_ change: Change?, snapshot: () -> Document) throws {
+        guard var journal, fileLock != nil, document.cleanupPlan == nil else { throw Journal.invalid }
+        try validateParent()
+        do {
+            let data = try journal.commit(change, snapshot: snapshot, encoder: encoder, original: original)
+            if let retained = journal.retainedLog { retainedLog = retained }
+            self.journal = journal
+            original = data
+        } catch { throw SFTPError.message("无法保存增量检查点，传输已停止：\(fileURL.path)\n\(error.localizedDescription)") }
+    }
+
+    private func persist(_ updated: Document, change: @autoclosure () -> Change? = nil) throws {
+        if journal != nil {
+            try writeJournal(change()) { updated }
+            document = updated
+            return
+        }
         try validateParent()
         let current = try readData()
         guard current == original else { throw SFTPError.message("续传检查点已被外部修改，已停止写入：\(fileURL.path)") }
         let data = try encoder.encode(updated)
-        guard data.count <= 64 * 1024 * 1024 else { throw SFTPError.message("续传检查点过大，已保留上一次记录并停止传输。") }
+        guard data.count <= CheckpointFile.limit else { throw SFTPError.message("续传检查点过大，已保留上一次记录并停止传输。") }
         do { try data.write(to: fileURL, options: .atomic) }
         catch { throw SFTPError.message("无法保存续传检查点，传输已停止：\(fileURL.path)\n\(error.localizedDescription)") }
         document = updated; original = data
@@ -340,18 +400,7 @@ public final class TransferCheckpoint: @unchecked Sendable {
 
     private func readData() throws -> Data? {
         // 非阻塞打开后再检查类型，避免路径被替换成 FIFO 时阻塞在 open。
-        let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        if fd < 0 {
-            if errno == ENOENT { return nil }
-            throw SFTPError.message("无法读取续传检查点：\(fileURL.path)")
-        }
-        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? file.close() }
-        var attributes = Darwin.stat()
-        guard fstat(fd, &attributes) == 0, attributes.st_mode & S_IFMT == S_IFREG, attributes.st_size <= 64 * 1024 * 1024 else {
-            throw SFTPError.message("续传检查点不是有效的普通文件。")
-        }
-        return try file.readToEnd() ?? Data()
+        try CheckpointFile.read(fileURL)?.0
     }
 
     private func reload() throws {
@@ -360,10 +409,22 @@ public final class TransferCheckpoint: @unchecked Sendable {
         guard original == nil || data != nil else {
             throw SFTPError.message("续传检查点已丢失，不能重新开始：\(fileURL.path)")
         }
-        original = data
-        guard let original else { document = Document(); return }
+        guard let data else { document = Document(); return }
+        if let journal, data == original {
+            try journal.verify(full: true)
+            return
+        }
+        let prior = (document, journal)
         do {
-            document = try JSONDecoder().decode(Document.self, from: original)
+            struct Version: Decodable { let version: Int }
+            let decoder = JSONDecoder()
+            if try decoder.decode(Version.self, from: data).version == 4 {
+                guard original == nil || journal != nil else { throw Journal.invalid }
+                journal = try Journal(fileURL: fileURL, data: data, document: &document)
+            } else {
+                guard journal == nil else { throw Journal.invalid }
+                document = try decoder.decode(Document.self, from: data)
+            }
             let legacy = document.attributes == nil && document.metadataProgress == nil
             guard (legacy && ((document.version == 1 && document.cleanupPlan == nil) || (document.version == 2 && document.cleanupPlan != nil))) ||
                     (document.version == 3 && document.attributes?.isEnabled == true),
@@ -383,6 +444,10 @@ public final class TransferCheckpoint: @unchecked Sendable {
                     throw SFTPError.message("属性处理状态无效")
                 }
             }
-        } catch { throw SFTPError.message("续传检查点损坏或不受支持，原文件未覆盖：\(fileURL.path)\n\(error.localizedDescription)") }
+            original = data
+        } catch {
+            (document, journal) = prior
+            throw SFTPError.message("续传检查点损坏或不受支持，原文件未覆盖：\(fileURL.path)\n\(error.localizedDescription)")
+        }
     }
 }

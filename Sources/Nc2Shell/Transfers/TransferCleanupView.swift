@@ -132,8 +132,16 @@ struct RecoveryMetadataCleanupView: View {
                         .font(.caption).foregroundStyle(WorkspaceAppearance.secondary)
                     if !candidates.isEmpty {
                         CleanupPathList {
-                            ForEach(candidates) {
-                                Text(verbatim: $0.path).fixedSize(horizontal: false, vertical: true)
+                            ForEach(candidates) { candidate in
+                                ForEach(candidate.details, id: \.path) { file in
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(verbatim: file.path)
+                                        Text("\(file.bytes) 字节 · 设备 \(file.device) · inode \(String(file.inode))")
+                                            .foregroundStyle(WorkspaceAppearance.secondary)
+                                        Text(verbatim: "SHA-256 \(file.digest)")
+                                            .foregroundStyle(WorkspaceAppearance.secondary)
+                                    }.fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
                     }

@@ -109,6 +109,11 @@ final class TransferPathReservations {
                 }
             }
 
+            mutating func formUnion(_ other: Paths) {
+                exact.formUnion(other.exact)
+                ancestors.formUnion(other.ancestors)
+            }
+
             func overlaps(_ other: Paths) -> Bool {
                 !exact.isDisjoint(with: other.ancestors) || !ancestors.isDisjoint(with: other.exact)
             }
@@ -125,7 +130,13 @@ final class TransferPathReservations {
             }
         }
 
-        fileprivate func conflicts(with other: ScopeSet) -> Bool {
+        mutating func formUnion(_ other: ScopeSet) {
+            if isEmpty { self = other; return }
+            reads.formUnion(other.reads)
+            writes.formUnion(other.writes)
+        }
+
+        func conflicts(with other: ScopeSet) -> Bool {
             writes.overlaps(other.writes) || writes.overlaps(other.reads) || reads.overlaps(other.writes)
         }
     }
@@ -133,8 +144,13 @@ final class TransferPathReservations {
     private enum Reservation { case paths(ScopeSet), exclusive }
     private var reservations: [UUID: Reservation] = [:]
     private var changeScheduled = false
+    private(set) var releaseRevision: UInt64 = 0
     private var preparing: Set<UUID> = []
     var isIdle: Bool { reservations.isEmpty && preparing.isEmpty }
+    var isExclusive: Bool {
+        if case .exclusive? = reservations.values.first { return true }
+        return false
+    }
 
     // 路径尚未解析时也不能让文件管理或退出越过刚提交的任务。
     func beginPreparing(_ id: UUID) {
@@ -171,6 +187,7 @@ final class TransferPathReservations {
 
     func release(id: UUID) {
         guard reservations.removeValue(forKey: id) != nil else { return }
+        releaseRevision &+= 1
         notifyChange()
     }
 

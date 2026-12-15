@@ -102,6 +102,12 @@ final class TransferMetadataIntegrationTests: XCTestCase {
 
     @MainActor
     func testAttributeFailurePreservesInstalledTreeAndRestartOnlyCompletesAttributes() async throws {
+        try await checkAttributeRestart(registered: false)
+        try await checkAttributeRestart(registered: true)
+    }
+
+    @MainActor
+    private func checkAttributeRestart(registered: Bool) async throws {
         let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
         let source = try write(root, "source/a").deletingLastPathComponent()
@@ -109,7 +115,15 @@ final class TransferMetadataIntegrationTests: XCTestCase {
         try attributes(source.appendingPathComponent("a"), mode: 0o640, time: 123)
         try attributes(source.appendingPathComponent("b"), mode: 0o750, time: 456)
         let target = root.appendingPathComponent("target")
-        let cp = try checkpoint(root)
+        let cp: TransferCheckpoint
+        if registered {
+            let store = TransferRecoveryStore(directoryURL: root.appendingPathComponent("records"))
+            let task = RecoverableTransfer(account: .init(profile: session.profile), name: "补属性", direction: .upload,
+                                           roots: [.init(localPath: source.path, remotePath: target.path)],
+                                           attributes: .init(preservePermissions: true, preserveModificationTime: true))
+            try store.register(task)
+            cp = try store.checkpoint(for: task)
+        } else { cp = try checkpoint(root) }
         try policy(root, ["denyName": "b"])
         do { _ = try await client.upload(local: source, remote: target.path, resolveConflict: { _ in .cancel }, checkpoint: cp); XCTFail("属性失败不能成功") }
         catch {

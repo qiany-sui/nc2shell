@@ -245,4 +245,133 @@ final class ParallelTransferIntegrationTests: XCTestCase {
         try await eventually { recovery.activeIDs.isEmpty && callbacks == 1 && items.allSatisfy { $0.state.isFinished } }
         XCTAssertEqual(items.map(\.state), [.failed, .failed])
     }
+
+    @MainActor
+    private func waitForPaths(_ recovery: TransferRecoveryManager) async {
+        await recovery.waitForUpdates()
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            TransferPaths.queue.async { DispatchQueue.main.async { done.resume() } }
+        }
+    }
+
+    @MainActor
+    func testOnlyIndependentJobCanPassBlockedMultiRootAndItsWaitingSuccessors() async throws {
+        var held: TransferConflictPrompt.Reply?
+        var asks = 0
+        let (session, model, _, recovery, root) = try await connected { _, _, reply in
+            asks += 1
+            if asks == 1 { held = reply } else { reply(.skip, false) }
+            return {}
+        }
+        defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let names = ["x", "y", "y (2)", "z", "z (2)", "free"]
+        let local = names.map { root.appendingPathComponent("local/\($0).txt") }
+        let remote = names.map { root.appendingPathComponent("remote/\($0).txt") }
+        for (index, url) in local.enumerated() { try Data([UInt8(index)]).write(to: url) }
+        try Data([42]).write(to: remote[0])
+        func send(_ indices: [Int]) {
+            model.upload(indices.map { local[$0] }, expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
+        }
+        send([0])
+        try await eventually { held != nil }
+        send([0, 1])
+        send([2, 3])
+        send([4])
+        send([5])
+        let items = model.transferItems
+        XCTAssertEqual(items.count, 5)
+        await waitForPaths(recovery)
+        XCTAssertNotEqual(items.last?.state, .queued)
+        if items.last?.state != .queued {
+            try await eventually { items.last?.state == .completed }
+            XCTAssertEqual(try Data(contentsOf: remote[5]), Data([5]))
+            XCTAssertEqual(recovery.activeIDs.count, 4)
+        }
+        XCTAssertTrue(items[0].isWaitingForConflict)
+        XCTAssertTrue(items[1...3].allSatisfy { $0.state == .queued })
+        XCTAssertTrue(remote[1...4].allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertEqual(asks, 1)
+        try XCTUnwrap(held)(.skip, false)
+        try await eventually { model.canTransfer && recovery.activeIDs.isEmpty }
+        XCTAssertEqual(model.transferItems.map(\.id), items.map(\.id))
+        XCTAssertTrue(items.allSatisfy { $0.state == .completed })
+        XCTAssertEqual(try Data(contentsOf: remote[0]), Data([42]))
+        for i in 1..<names.count { XCTAssertEqual(try Data(contentsOf: remote[i]), Data([UInt8(i)])) }
+        XCTAssertTrue(TransferPathReservations.shared.isIdle)
+    }
+
+    @MainActor
+    func testSerialLimitAndQueuedPauseBlockPassingUntilResumeAndCancelReleasesWaitingPaths() async throws {
+        let (session, model, settings, recovery, root) = try await connected()
+        let reservations = TransferPathReservations.shared, id = UUID()
+        defer {
+            reservations.release(id: id)
+            model.disconnect(); session.disconnect()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let x = root.appendingPathComponent("local/x"), y = root.appendingPathComponent("local/y")
+        let free = root.appendingPathComponent("local/free")
+        for file in [x, y, free] { try Data([1]).write(to: file) }
+        let held = try TransferPathReservations.Scope.capture(roots: [.init(localPath: x.path, remotePath: model.path + "/x")], upload: true)
+        XCTAssertTrue(reservations.acquire(id: id, scopes: .init(held)))
+        var preferences = settings.preferences
+        preferences.maxConcurrentTransfers = 1
+        settings.applyPreferences(preferences)
+        for files in [[x, y], [y], [free]] {
+            model.upload(files, expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
+        }
+        let items = model.transferItems
+        await waitForPaths(recovery)
+        XCTAssertEqual(items.map(\.state), [.queued, .queued, .queued])
+        model.pauseTransfer(items[0].id)
+        preferences.maxConcurrentTransfers = 2
+        settings.applyPreferences(preferences)
+        await waitForPaths(recovery)
+        XCTAssertEqual(items.map(\.state), [.paused, .queued, .queued])
+        model.resumeTransfer(items[0].id)
+        XCTAssertNotEqual(items[2].state, .queued)
+        if items[2].state != .queued { try await eventually { items[2].state == .completed } }
+        XCTAssertEqual(items[1].state, .queued)
+        model.cancelQueuedTransfer(items[0].id)
+        try await eventually { items[1].state == .completed && items[2].state == .completed && recovery.activeIDs.isEmpty }
+        XCTAssertEqual(items[0].state, .cancelled)
+        XCTAssertEqual(recovery.pendingRecords.map(\.id), [items[0].recoveryID])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("remote/x").path))
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("remote/y")), Data([1]))
+    }
+
+    @MainActor
+    func testPausingAnAlreadyBlockedBatchStopsPassingAndCancellationFreesItsOtherRoot() async throws {
+        let (session, model, _, recovery, root) = try await connected()
+        let reservations = TransferPathReservations.shared, owner = UUID()
+        defer {
+            reservations.release(id: owner)
+            model.disconnect(); session.disconnect()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let files = ["x", "y", "free"].map { root.appendingPathComponent("local/\($0)") }
+        for file in files { try Data([7]).write(to: file) }
+        let scopes = try TransferPathReservations.Scope.capture(roots: [.init(localPath: files[0].path, remotePath: model.path + "/x")], upload: true)
+        XCTAssertTrue(reservations.acquire(id: owner, scopes: .init(scopes)))
+        func send(_ urls: [URL]) {
+            model.upload(urls, expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
+        }
+        send([files[0]])
+        send([files[0], files[1]])
+        send([files[1]])
+        await waitForPaths(recovery)
+        XCTAssertEqual(model.transferItems.map(\.state), [.queued, .queued, .queued])
+        model.pauseTransfer(model.transferItems[1].id)
+        send([files[2]])
+        await waitForPaths(recovery)
+        let items = model.transferItems
+        XCTAssertEqual(items.map(\.state), [.queued, .paused, .queued, .queued])
+        model.cancelQueuedTransfer(items[1].id)
+        try await eventually { items[2].state == .completed && items[3].state == .completed }
+        XCTAssertEqual(items[0].state, .queued)
+        reservations.release(id: owner)
+        try await eventually { items[0].state == .completed && recovery.activeIDs.isEmpty }
+        XCTAssertEqual(recovery.pendingRecords.map(\.id), [items[1].recoveryID])
+        XCTAssertTrue(reservations.isIdle)
+    }
 }
