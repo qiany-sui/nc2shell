@@ -20,6 +20,9 @@ extension TransferEngine {
                 let left = a.path.split(separator: "/").count, right = b.path.split(separator: "/").count
                 return left == right ? a.path < b.path : left > right
             }
+            let localDirectories = Dictionary(uniqueKeysWithValues: current.items.compactMap { item in
+                item.isDirectory && !item.remote ? (item.path.pathBytes, item) : nil
+            })
             for item in ordered {
                 try self.transport.checkCancellation()
                 guard try self.checkCleanupItem(item, allowMissing: true) else { continue }
@@ -29,6 +32,12 @@ extension TransferEngine {
                 if item.remote {
                     try self.remoteFS.remove(item.path, directory: item.isDirectory)
                 } else {
+                    // 删除顺序是子项优先；父目录被换时不能等到最后 rmdir 才发现。
+                    var parent = self.storage.parent(item.path)
+                    while let directory = localDirectories[parent.pathBytes] {
+                        _ = try self.checkCleanupItem(directory, allowMissing: false)
+                        parent = self.storage.parent(parent)
+                    }
                     let result = item.isDirectory ? Darwin.rmdir(item.path) : Darwin.unlink(item.path)
                     guard result == 0 else { throw SFTPError.message("无法清理暂存，已保留剩余内容：\(item.path)\n\(String(cString: strerror(errno)))") }
                 }
@@ -108,6 +117,9 @@ extension TransferEngine {
                     try inspectCleanupNode(child, insideStaging: false, checkpoint: checkpoint, items: &items)
                 }
             } else if record.sourceSnapshot.directory {
+                if !record.upload {
+                    try storage.requireLocalTemporary(record.temporary, identity: record.downloadDirectoryIdentity(), directory: true)
+                }
                 guard let directory = try storage.metadata(record.temporary, remote: record.upload), directory.directory else {
                     throw SFTPError.message("暂存目录缺失或类型变化：\(record.temporary)")
                 }
@@ -118,7 +130,9 @@ extension TransferEngine {
                 let actual = Set(try storage.names(record.temporary, remote: record.upload).map { RemoteFile.join(record.temporary, $0).pathBytes })
                 let expected = Set(items[start...].map(\.path).filter { storage.parent($0).utf8.elementsEqual(record.temporary.utf8) }.map(\.pathBytes))
                 guard actual == expected else { throw SFTPError.message("暂存目录含有未经确认的成员，未清理：\(record.temporary)") }
-                items.append(try cleanupItem(record.temporary, remote: record.upload, snapshot: directory))
+                let item = try cleanupItem(record.temporary, remote: record.upload, snapshot: directory)
+                try CleanupEvidence.directory(record.localTemporaryIdentity).validate(item)
+                items.append(item)
             } else {
                 items.append(try inspectCleanupFile(record))
             }

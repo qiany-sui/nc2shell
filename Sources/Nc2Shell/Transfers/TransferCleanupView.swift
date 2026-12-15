@@ -72,6 +72,10 @@ struct TransferCleanupView: View {
             WorkspaceFormSection(title: "清理结果", icon: "checkmark.circle") {
                 Text("清理完成，任务恢复资料已移除。").font(.system(size: 13))
             }
+        } else if controller.phase == .checkpointRetained, let warning = controller.error {
+            WorkspaceFormSection(title: "清理结果", icon: "exclamationmark.triangle") {
+                Text(warning).font(.system(size: 13)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
         } else if let error = controller.error {
             ScrollView { WorkspaceFormMessage(message: error) }
         }

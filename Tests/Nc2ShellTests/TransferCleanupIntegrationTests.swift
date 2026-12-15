@@ -60,6 +60,102 @@ final class TransferCleanupIntegrationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.source.path))
     }
 
+    func testCleanupFailureAtEachMetadataRemovalCanBeRecoveredAfterRestart() async throws {
+        for failingFile in ["task.json", "checkpoint.json"] {
+            let (session, client, root) = try await connectedSFTP()
+            defer { client.cancel(); session.disconnect() }
+            let records = root.appendingPathComponent("records")
+            let store = TransferRecoveryStore(directoryURL: records) { url in
+                if url.lastPathComponent == failingFile { throw CocoaError(.fileWriteNoPermission) }
+                try FileManager.default.removeItem(at: url)
+            }
+            let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
+            let data = Data(repeating: 5, count: 98_304)
+            try data.write(to: source)
+            let task = RecoverableTransfer(account: .init(profile: session.profile), name: "收尾", direction: .download,
+                                           roots: [.init(localPath: target.path, remotePath: source.path)])
+            try store.register(task)
+            let cp = try store.checkpoint(for: task)
+            do {
+                try await client.download(remote: source.path, local: target, resolveConflict: { _ in .cancel }, checkpoint: cp) {
+                    if $0 >= 32_768 { client.cancel() }
+                }
+                XCTFail("应产生真实半成品")
+            } catch {}
+            let partial = try XCTUnwrap(cp.records.first?.temporary)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: partial))
+            let reservations = TransferPathReservations()
+            let controller = TransferCleanupController(reservations: reservations)
+            controller.connect(profile: session.profile) { try SFTPClient(profile: session.profile, controlPath: XCTUnwrap(session.controlPath)) }
+            func clean(_ manager: TransferRecoveryManager) async throws {
+                await manager.waitForUpdates()
+                controller.prepare(task.id, manager: manager)
+                try await eventually { !controller.isWorking }
+                XCTAssertEqual(controller.phase, .ready, controller.error ?? "")
+                controller.confirm()
+                try await eventually { !controller.isWorking }
+                XCTAssertTrue(reservations.isIdle && manager.activeIDs.isEmpty)
+            }
+            let manager = TransferRecoveryManager(store: store)
+            try await clean(manager)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: partial))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: cp.fileURL.path))
+            let restarted = TransferRecoveryManager(store: TransferRecoveryStore(directoryURL: records))
+            await restarted.waitForUpdates()
+            XCTAssertEqual(manager.records, restarted.records)
+            if failingFile == "task.json" {
+                XCTAssertEqual(controller.phase, .failed)
+                XCTAssertNotNil(restarted.records.first?.cleanupStartedAt)
+                try await clean(restarted)
+                XCTAssertEqual(controller.phase, .done, controller.error ?? "")
+            } else {
+                XCTAssertEqual(controller.phase, .checkpointRetained)
+                XCTAssertTrue(manager.records.isEmpty)
+                XCTAssertTrue(controller.error?.contains("传输管理") == true)
+                XCTAssertTrue(controller.error?.contains("清理本地恢复资料") == true)
+                let candidates = try await restarted.orphanedMetadata()
+                XCTAssertEqual(candidates.map(\.id), [task.id])
+                try await restarted.removeOrphanedMetadata(candidates)
+            }
+            XCTAssertTrue(try store.load().isEmpty)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: cp.fileURL.path))
+            XCTAssertEqual(try Data(contentsOf: source), data)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        }
+    }
+
+    func testControllerDoesNotTreatMissingCheckpointAsCompletedCleanup() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect() }
+        let store = TransferRecoveryStore(directoryURL: root.appendingPathComponent("records"))
+        for attributes in [TransferAttributeOptions(), .init(preserveModificationTime: true)] {
+            let task = RecoverableTransfer(account: .init(profile: session.profile), name: "已中断的清理", direction: .download,
+                                           roots: [.init(localPath: root.appendingPathComponent("file").path, remotePath: "/file")],
+                                           attributes: attributes)
+            try store.register(task)
+            try store.markCleanupStarted(task.id)
+            let file = store.checkpointURL(for: task.id)
+            try FileManager.default.removeItem(at: file)
+            let manager = TransferRecoveryManager(store: store)
+            await manager.waitForUpdates()
+            let reservations = TransferPathReservations()
+            let controller = TransferCleanupController(reservations: reservations)
+            controller.connect(profile: session.profile) { try SFTPClient(profile: session.profile, controlPath: XCTUnwrap(session.controlPath)) }
+            controller.prepare(task.id, manager: manager)
+            try await eventually { !controller.isWorking }
+            XCTAssertEqual(controller.phase, .failed)
+            let message = try XCTUnwrap(controller.error)
+            XCTAssertTrue(message.contains("检查点已丢失") && message.contains("移除记录"), message)
+            XCTAssertTrue(reservations.isIdle && manager.activeIDs.isEmpty)
+            XCTAssertFalse(manager.canRecover(task.id))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            let remaining = try XCTUnwrap(manager.pendingRecords.first)
+            XCTAssertNotNil(remaining.cleanupStartedAt)
+            try await manager.removeRecord(remaining)
+            XCTAssertTrue(try store.load().isEmpty)
+        }
+    }
+
     @MainActor private struct Fixture {
         let session: TerminalSession
         let root: URL
@@ -128,6 +224,108 @@ final class TransferCleanupIntegrationTests: XCTestCase {
                     XCTFail("清理后禁止续传")
                 } catch { XCTAssertTrue(error.localizedDescription.contains("放弃续传"), error.localizedDescription) }
             }
+        }
+    }
+
+    // 保持成员内容和 inode 不变，只更换暂存目录自身。
+    private nonisolated static func replaceParent(_ path: String, keepingOriginalAt aside: URL) throws {
+        let files = FileManager.default, directory = URL(fileURLWithPath: path)
+        try files.moveItem(at: directory, to: aside)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        for child in try files.contentsOfDirectory(at: aside, includingPropertiesForKeys: nil) {
+            try files.moveItem(at: child, to: directory.appendingPathComponent(child.lastPathComponent))
+        }
+    }
+
+    func testDownloadDirectoryRejectsReplacementAndLegacyMissingIdentity() async throws {
+        for legacy in [false, true] {
+            let f = try await interrupted(upload: false, directory: true); defer { f.close() }
+            let client = try f.client(); defer { client.cancel() }
+            var parent = try XCTUnwrap(f.checkpoint.records.first { $0.source == f.source.path })
+            let file = try XCTUnwrap(f.checkpoint.records.first { $0.phase == .copying && !$0.sourceSnapshot.directory })
+            let temporary = URL(fileURLWithPath: file.temporary)
+            let prefix = try Data(contentsOf: temporary)
+            XCTAssertNotNil(parent.localTemporaryIdentity)
+            if legacy {
+                parent.localTemporaryIdentity = nil
+                try f.checkpoint.save(parent, key: TransferCheckpoint.key(upload: false, source: parent.source, requested: parent.requested))
+            } else {
+                try Self.replaceParent(parent.temporary, keepingOriginalAt: f.root.appendingPathComponent("held"))
+            }
+            let restored = try TransferCheckpoint(fileURL: f.checkpoint.fileURL)
+            let before = try Data(contentsOf: restored.fileURL)
+            do {
+                _ = try await client.inspectCleanup(task: f.task, checkpoint: restored)
+                XCTFail("不能在预览时认领缺少原始身份证据的目录")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("身份"), error.localizedDescription) }
+            do {
+                try await client.download(remote: f.source.path, local: f.target, resolveConflict: { _ in .cancel }, checkpoint: restored)
+                XCTFail("不能在未知目录中继续下载")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("身份"), error.localizedDescription) }
+            XCTAssertEqual(try? Data(contentsOf: temporary), prefix)
+            XCTAssertEqual(try Data(contentsOf: restored.fileURL), before)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: f.target.path))
+        }
+    }
+
+    func testDownloadDirectoryCleanupBindsPreviewAndSavedIntentToCreation() async throws {
+        let f = try await interrupted(upload: false, directory: true); defer { f.close() }
+        let client = try f.client(); defer { client.cancel() }
+        let plan = try await client.inspectCleanup(task: f.task, checkpoint: f.checkpoint)
+        let parent = try XCTUnwrap(f.checkpoint.records.first { $0.source == f.source.path })
+        let folder = try XCTUnwrap(plan.items.first { $0.path == parent.temporary })
+        try Self.replaceParent(folder.path, keepingOriginalAt: f.root.appendingPathComponent("held"))
+        do {
+            try await client.executeCleanup(task: f.task, checkpoint: f.checkpoint, expectedPlan: plan)
+            XCTFail("预览后替换的目录不能删除")
+        } catch {}
+        XCTAssertNil(f.checkpoint.cleanupPlan)
+        let attrs = try FileManager.default.attributesOfItem(atPath: folder.path)
+        var changed = folder.snapshot
+        changed.inode = try XCTUnwrap(attrs[.systemFileNumber] as? NSNumber).uint64Value
+        XCTAssertNotEqual(changed.inode, folder.snapshot.inode)
+        let forged = plan.items.map { item in
+            item.path == folder.path ? TransferCleanupPlan.Item(path: item.path, remote: false, snapshot: changed,
+                                                               localDevice: item.localDevice) : item
+        }
+        try f.checkpoint.markCleanupStarted(.init(taskID: f.task.id, items: forged))
+        let restored = try TransferCheckpoint(fileURL: f.checkpoint.fileURL)
+        do {
+            _ = try await client.inspectCleanup(task: f.task, checkpoint: restored)
+            XCTFail("仅凭清理清单不能更改暂存目录的原始身份")
+        } catch {}
+        for item in plan.items { XCTAssertTrue(FileManager.default.fileExists(atPath: item.path)) }
+    }
+
+    func testDownloadDirectoryRechecksParentBeforeWritingOrDiscarding() async throws {
+        for attributes in [nil, TransferAttributeOptions(), .init(preserveModificationTime: true)] {
+            let (session, client, root) = try await connectedSFTP()
+            defer { client.cancel(); session.disconnect() }
+            let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+            let data = Data(repeating: 1, count: 98_304)
+            try data.write(to: source.appendingPathComponent("file"))
+            let checkpoint = try attributes.map { try TransferCheckpoint(fileURL: root.appendingPathComponent("checkpoint.json"), attributes: $0) }
+            @Sendable func staging() throws -> URL {
+                let entries = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                return try XCTUnwrap(entries.first { $0.lastPathComponent.hasPrefix(".nc2shell-download-") })
+            }
+            do {
+                try await client.download(remote: source.path, local: target, resolveConflict: { _ in .cancel }, checkpoint: checkpoint) { bytes in
+                    guard bytes == 32_768 else { return }
+                    do { try Self.replaceParent(staging().path, keepingOriginalAt: root.appendingPathComponent("held")) }
+                    catch { XCTFail("未能更换暂存目录：\(error)") }
+                }
+                XCTFail("父目录被换后不能继续写入子项")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("身份"), error.localizedDescription) }
+            if let checkpoint {
+                let file = try XCTUnwrap(checkpoint.records.first { !$0.sourceSnapshot.directory })
+                XCTAssertEqual(file.offset, 32_768)
+            }
+            let children = try FileManager.default.contentsOfDirectory(at: staging(), includingPropertiesForKeys: nil)
+            XCTAssertEqual(children.count, 1, "失败收尾不能删除已移到新目录中的文件")
+            if let child = children.first { XCTAssertEqual(try Data(contentsOf: child), data.prefix(32_768)) }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
         }
     }
 

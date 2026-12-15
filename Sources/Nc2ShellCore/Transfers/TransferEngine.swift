@@ -203,6 +203,7 @@ extension TransferEngine {
         private func stageAndInstall(_ record: inout Record, key: String, depth: Int) throws {
             let source = record.source, currentSource = record.sourceSnapshot
             try storage.requireSnapshot(record.previous, at: record.target, remote: upload, content: true)
+            try journal.requireDownloadDirectories(using: storage)
             if record.phase == .prepared {
                 guard try storage.metadata(record.temporary, remote: upload) == nil else {
                     throw SFTPError.message("暂存创建结果不明，不能覆盖现有内容。")
@@ -211,7 +212,7 @@ extension TransferEngine {
                     if upload { try engine.remoteFS.makeDirectory(record.temporary) }
                     else {
                         guard mkdir(record.temporary, 0o700) == 0 else { throw SFTPError.message("无法创建下载暂存目录。") }
-                        if journal.checkpoint == nil { record.localTemporaryIdentity = try storage.localDirectoryIdentity(record.temporary) }
+                        record.localTemporaryIdentity = try storage.localDirectoryIdentity(record.temporary)
                     }
                 } else {
                     let created = try storage.open(record.temporary, remote: upload, writing: true, create: true)
@@ -221,11 +222,18 @@ extension TransferEngine {
                 record.phase = .copying; try journal.save(record, key: key)
             }
             if currentSource.directory {
+                if !upload {
+                    let identity = try record.downloadDirectoryIdentity()
+                    try storage.requireLocalTemporary(record.temporary, identity: identity, directory: true)
+                    journal.downloadDirectories.append((record.temporary, identity))
+                }
+                defer { if !upload { journal.downloadDirectories.removeLast() } }
                 let expectedNames = Set((currentSource.children ?? [:]).keys)
                 let childTemporaryNames = journal.records.filter { storage.parent($0.temporary).utf8.elementsEqual(record.temporary.utf8) }.map { ($0.temporary as NSString).lastPathComponent }
                 let allowed = expectedNames.union(childTemporaryNames)
                 guard try storage.names(record.temporary, remote: upload).allSatisfy(allowed.containsPath) else { throw SFTPError.message("续传暂存目录成员已变化。") }
                 for name in expectedNames.sorted() {
+                    try journal.requireDownloadDirectories(using: storage)
                     let childSource = RemoteFile.join(source, name), childTarget = RemoteFile.join(record.temporary, name)
                     if journal.record(TransferCheckpoint.key(upload: upload, source: childSource, requested: childTarget)) == nil,
                        try storage.metadata(childTarget, remote: upload) != nil {
@@ -252,10 +260,13 @@ extension TransferEngine {
                     guard installed == staging else { throw SFTPError.message("下载目标在安装时已变化。") }
                     record.result = installed
                 } else {
-                    guard let installed = try storage.snapshot(record.target, remote: true, content: false, depth: depth, includePermissions: journal.attributes.isEnabled) else {
+                    // 在备份仍可用时核对实际覆盖的内容。整目录替换只在替换根回读一次。
+                    let verifyContent = record.choice == .replace
+                    guard let installed = try storage.snapshot(record.target, remote: true, content: verifyContent,
+                                                               depth: depth, includePermissions: journal.attributes.isEnabled) else {
                         throw SFTPError.message("上传目标在安装后已变化。")
                     }
-                    record.result = try uploadedSnapshot(currentSource, installed: installed)
+                    record.result = try uploadedSnapshot(currentSource, installed: installed, verifyContent: verifyContent)
                 }
             } didRestore: {
                 record.phase = .copying
@@ -265,7 +276,9 @@ extension TransferEngine {
         }
 
         private func verifiedDownload(_ record: Record, at path: String, depth: Int) throws -> Snapshot {
-            if let identity = record.localTemporaryIdentity { try storage.requireLocalTemporary(path, identity: identity, directory: record.sourceSnapshot.directory) }
+            try journal.requireDownloadDirectories(using: storage)
+            guard let identity = record.localTemporaryIdentity else { throw SFTPError.message("缺少下载暂存身份：\(path)") }
+            try storage.requireLocalTemporary(path, identity: identity, directory: record.sourceSnapshot.directory)
             guard let snapshot = try storage.snapshot(path, remote: false, content: true, depth: depth, includePermissions: journal.attributes.isEnabled),
                   snapshot.directory == record.sourceSnapshot.directory else { throw SFTPError.message("下载暂存类型已变化。") }
             if snapshot.directory {
@@ -286,24 +299,28 @@ extension TransferEngine {
             return snapshot
         }
 
-        private func uploadedSnapshot(_ source: Snapshot, installed: Snapshot) throws -> Snapshot {
+        private func uploadedSnapshot(_ source: Snapshot, installed: Snapshot, verifyContent: Bool) throws -> Snapshot {
             guard source.directory == installed.directory else { throw SFTPError.message("上传目标类型已变化。") }
             var result = installed
             if source.directory {
-                guard Set((source.children ?? [:]).keys) == Set((installed.children ?? [:]).keys) else {
+                guard let expected = source.children, let actual = installed.children, expected.count == actual.count else {
                     throw SFTPError.message("上传目标目录成员已变化。")
                 }
                 var children: [String: Snapshot] = [:]
-                for (name, child) in source.children ?? [:] {
-                    guard let actual = installed.children?[path: name] else { throw SFTPError.message("上传目标目录成员已变化。") }
-                    children[name] = try uploadedSnapshot(child, installed: actual)
+                for (name, child) in expected {
+                    guard let item = actual[path: name] else { throw SFTPError.message("上传目标目录成员已变化。") }
+                    children[name] = try uploadedSnapshot(child, installed: item, verifyContent: verifyContent)
                 }
                 result.children = children
             } else {
-                guard source.digest != nil, installed.size == nil || source.size == installed.size else {
+                guard let digest = source.digest, installed.size == nil || source.size == installed.size else {
                     throw SFTPError.message("上传目标长度已变化。")
                 }
-                result.digest = source.digest
+                if verifyContent {
+                    guard installed.digest == digest else { throw SFTPError.message("上传目标内容校验失败，已停止删除备份。") }
+                } else {
+                    result.digest = digest
+                }
             }
             return result
         }

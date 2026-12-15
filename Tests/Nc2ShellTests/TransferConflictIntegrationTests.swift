@@ -1,5 +1,5 @@
 import XCTest
-import Nc2ShellCore
+@testable import Nc2ShellCore
 @testable import Nc2Shell
 
 final class TransferConflictIntegrationTests: XCTestCase {
@@ -35,6 +35,126 @@ final class TransferConflictIntegrationTests: XCTestCase {
         _ = try await client.download(remote: root.appendingPathComponent("source-dir").path, local: root.appendingPathComponent("download-dir"), resolveConflict: { _ in .replace })
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("download-dir").path), ["new.txt"])
         XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix(".nc2shell-") })
+    }
+
+    @MainActor
+    func testUploadReplacementKeepsBackupForChangedOrUnreadableContent() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect() }
+        let store = TransferRecoveryStore(directoryURL: root.appendingPathComponent("records"))
+        for mode in ["ordinary", "attributes", "unreadable"] {
+            let base = root.appendingPathComponent(mode)
+            let target = try write(base, "target", "old")
+            let source = base.appendingPathComponent("source")
+            let data = Data(repeating: 65, count: 65_536)
+            try data.write(to: source)
+            let task = RecoverableTransfer(account: .init(profile: session.profile), name: mode, direction: .upload,
+                                           roots: [.init(localPath: source.path, remotePath: target.path)],
+                                           attributes: .init(preserveModificationTime: mode == "attributes"))
+            try store.register(task)
+            let checkpoint = try store.checkpoint(for: task)
+            if mode == "unreadable" {
+                // 旧目标只有三个字节，只有读回新文件才会触发第二块的拒读。
+                _ = try write(base, ".nc2-pipeline.json", #"{"failReadOffset":32768}"#)
+            }
+            var failure = ""
+            do {
+                try await client.upload(local: source, remote: target.path, resolveConflict: { _ in .replace }, checkpoint: checkpoint) { bytes in
+                    guard mode != "unreadable", bytes == 65_536 else { return }
+                    do {
+                        let files = try FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)
+                        let staged = try XCTUnwrap(files.first { $0.lastPathComponent.hasPrefix(".nc2shell-upload-") })
+                        let handle = try FileHandle(forWritingTo: staged)
+                        defer { try? handle.close() }
+                        try handle.seek(toOffset: 32_768)
+                        try handle.write(contentsOf: Data([66]))
+                    } catch { XCTFail("改写同长度暂存失败：\(error)") }
+                }
+                XCTFail("覆盖内容未通过实际校验，不应成功：\(mode)")
+            } catch { failure = error.localizedDescription }
+            let saved = try XCTUnwrap(store.checkpoint(for: task).records.first)
+            XCTAssertEqual(saved.phase, .installing)
+            XCTAssertNil(saved.result)
+            XCTAssertTrue(failure.contains(saved.backup) && failure.contains(target.path), failure)
+            XCTAssertEqual(try? read(URL(fileURLWithPath: saved.backup)), "old")
+            var installed = data
+            if mode != "unreadable" { installed[32_768] = 66 }
+            XCTAssertEqual(try Data(contentsOf: target), installed)
+        }
+    }
+
+    @MainActor
+    func testUploadReplacementRechecksInstalledDirectoryAndMergedFile() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect() }
+        for merge in [false, true] {
+            let base = root.appendingPathComponent(merge ? "merge" : "replace")
+            let source = base.appendingPathComponent("source")
+            let target = base.appendingPathComponent(merge ? "target" : "nc2-delay-rename")
+            let child = merge ? "nc2-delay-rename" : "nested/file"
+            _ = try write(source, child, "new")
+            let installed = try write(target, child, "old")
+            let backupParent = merge ? target : base
+            let transfer = Task {
+                try await client.upload(local: source, remote: target.path, resolveConflict: { conflict in
+                    merge && conflict.sourceIsDirectory ? .merge : .replace
+                })
+            }
+            // 夹具在改名后暂缓回复，等真实目标出现后再改写。
+            try await eventually { (try? self.read(installed)) == "new" }
+            let paths = try FileManager.default.contentsOfDirectory(at: backupParent, includingPropertiesForKeys: nil)
+            let backup = try XCTUnwrap(paths.first { $0.lastPathComponent.hasPrefix(".nc2shell-backup-") })
+            let original = merge ? backup : backup.appendingPathComponent(child)
+            XCTAssertEqual(try read(original), "old")
+            try Data("bad".utf8).write(to: installed)
+            do { _ = try await transfer.value; XCTFail("安装时被改写的子项不应通过校验") }
+            catch { XCTAssertTrue(error.localizedDescription.contains(backup.path), error.localizedDescription) }
+            XCTAssertEqual(try? read(original), "old")
+            XCTAssertEqual(try read(installed), "bad")
+        }
+    }
+
+    @MainActor
+    func testUploadReplacementReadsOnceAndRetainsBackupWhenReadbackIsInterrupted() async throws {
+        struct Request: Decodable { let operation, path: String; let count, offset: Int }
+        for action in ["complete", "cancel", "disconnect"] {
+            let (session, unused, root) = try await connectedSFTP()
+            defer { unused.cancel(); session.disconnect() }
+            let limiter = TransferBandwidthLimiter(downloadBytesPerSecond: action == "complete" ? 0 : 4096)
+            let client = try SFTPClient(profile: session.profile, controlPath: XCTUnwrap(session.controlPath), bandwidthLimiter: limiter)
+            defer { client.cancel() }
+            let target = try write(root, "target", "old")
+            let source = root.appendingPathComponent("source")
+            try Data(repeating: 1, count: 65_536).write(to: source)
+            let checkpoint = try TransferCheckpoint(fileURL: root.appendingPathComponent("record.json"))
+            try Data().write(to: root.appendingPathComponent(".nc2-resume-trace-enabled"))
+            let trace = root.appendingPathComponent(".nc2-resume-trace.jsonl")
+            func newContentReads() -> [Int] {
+                guard let log = try? String(contentsOf: trace, encoding: .utf8) else { return [] }
+                return log.split(separator: "\n").compactMap { line in
+                    guard let request = try? JSONDecoder().decode(Request.self, from: Data(line.utf8)),
+                          request.operation == "read", request.path == target.path, request.count == 32_768 else { return nil }
+                    return request.offset
+                }
+            }
+            let transfer = Task {
+                try await client.upload(local: source, remote: target.path, resolveConflict: { _ in .replace }, checkpoint: checkpoint)
+            }
+            if action == "complete" {
+                let result = try await transfer.value
+                XCTAssertEqual(result.bytes, 65_536)
+                XCTAssertEqual(newContentReads(), [0, 32_768])
+            } else {
+                // 限制回读带宽，观察到首块请求后再中断，避免依赖固定延时。
+                try await eventually { !newContentReads().isEmpty }
+                if action == "cancel" { client.cancel() } else { session.disconnect() }
+                do { _ = try await transfer.value; XCTFail("回读中断不能报告完成") }
+                catch { XCTAssertTrue(error.localizedDescription.contains(".nc2shell-backup-")) }
+                let record = try XCTUnwrap(checkpoint.records.first)
+                XCTAssertEqual(record.phase, .installing)
+                XCTAssertEqual(try read(URL(fileURLWithPath: record.backup)), "old")
+            }
+        }
     }
 
     @MainActor

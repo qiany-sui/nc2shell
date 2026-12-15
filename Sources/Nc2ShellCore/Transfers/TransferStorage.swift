@@ -157,7 +157,6 @@ struct TransferStorage: Sendable {
 
     func write(_ data: Data, to file: FileHandle, offset: UInt64,
                localPath: String, identity: TransferCheckpoint.LocalIdentity?, synchronize: Bool) throws {
-        try transport.waitUntilResumed()
         guard let identity, try localIdentity(file) == identity else { throw SFTPError.message("本地续传暂存文件身份已变化。") }
         try requireLocalTemporary(localPath, identity: identity)
         try file.seek(toOffset: offset); try file.write(contentsOf: data)

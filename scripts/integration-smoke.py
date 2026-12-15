@@ -32,6 +32,8 @@ class ResumeTraceHandle(paramiko.SFTPHandle):
     def read(self, offset, length):
         self.trace("read", offset, length)
         options = self.pipeline_options()
+        if offset == options.get("failReadOffset"):
+            return paramiko.SFTP_PERMISSION_DENIED
         if offset == options.get("eofOffset"):
             return b""
         if options.get("shortRead"):

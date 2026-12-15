@@ -898,9 +898,9 @@ final class SSHIntegrationTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         let original = "中文 '目录' $\n空格"
         try await client.createDirectory(in: root.path, name: original)
+        try Data([1, 2, 3]).write(to: root.appendingPathComponent(original).appendingPathComponent("child.txt"))
         let folderListing = try await client.list(path: root.path)
         let folder = try XCTUnwrap(folderListing.files.first)
-        try Data([1, 2, 3]).write(to: root.appendingPathComponent(original).appendingPathComponent("child.txt"))
         try await client.rename(folder, in: root.path, to: "重命名后的目录")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(original).path))
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("重命名后的目录/child.txt")), Data([1, 2, 3]))
@@ -913,6 +913,54 @@ final class SSHIntegrationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: target), Data([9]))
         try await client.rename(file, in: root.path, to: "新文件名 \"引号\".txt")
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("新文件名 \"引号\".txt")), Data([9]))
+    }
+
+    @MainActor
+    func testRemoteManagementRejectsReplacedDirectoriesBeforeRenameAndDelete() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect() }
+        let files = FileManager.default
+        for name in ["rename", "delete"] {
+            let folder = root.appendingPathComponent(name)
+            let child = folder.appendingPathComponent("child")
+            func create(_ byte: UInt8, at time: TimeInterval) throws {
+                try files.createDirectory(at: folder, withIntermediateDirectories: false)
+                try Data([byte]).write(to: child)
+                try files.setAttributes([.modificationDate: Date(timeIntervalSince1970: time)], ofItemAtPath: folder.path)
+            }
+            try create(1, at: 1_700_000_000)
+            let listing = try await client.list(path: root.path)
+            let selected = try XCTUnwrap(listing.files.first { $0.name == name })
+            try files.moveItem(at: folder, to: root.appendingPathComponent(name + "-old"))
+            try create(2, at: 1_700_000_060)
+            do {
+                if name == "rename" { try await client.rename(selected, in: root.path, to: "renamed") }
+                else { try await client.delete(selected, in: root.path) }
+                XCTFail("同名目录的修改时间已经改变，应要求重新确认")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("重新确认")) }
+            XCTAssertEqual(try Data(contentsOf: child), Data([2]))
+        }
+    }
+
+    @MainActor
+    func testRemoteManagementRechecksChildrenAndAcceptsPartialDirectoryListing() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect() }
+        let folder = root.appendingPathComponent("nc2-permissions-partial-listing")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let listing = try await client.list(path: root.path)
+        let selected = try XCTUnwrap(listing.files.first)
+        XCTAssertFalse(selected.hasSize)
+        XCTAssertNil(selected.modifiedTime)
+        try await client.rename(selected, in: root.path, to: "tree")
+        // READDIR 给出子文件的长度，随后的 LSTAT 不再提供，不能继续删除。
+        let child = root.appendingPathComponent("tree/nc2-estimate-unknown-size")
+        try Data([3]).write(to: child)
+        let refreshed = try await client.list(path: root.path)
+        let tree = try XCTUnwrap(refreshed.files.first)
+        do { try await client.delete(tree, in: root.path); XCTFail("已知的子项属性丢失时必须停止") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("重新确认")) }
+        XCTAssertEqual(try Data(contentsOf: child), Data([3]))
     }
 
     @MainActor

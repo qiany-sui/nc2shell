@@ -146,12 +146,17 @@ final class TransferRecoveryManager: ObservableObject {
         return marked
     }
 
-    func completeCleanup(_ ticket: TransferRecoveryTicket, marked: RecoverableTransfer) async throws {
+    func completeCleanup(_ ticket: TransferRecoveryTicket, marked: RecoverableTransfer, checkpoint: TransferCheckpoint) async throws {
         guard owns(ticket) else { throw ProfileError("任务占用已失效。") }
         let id = ticket.record.id
         try await update({ store, records in
-            try store.removeCompletedCleanup(id, expected: marked)
+            try store.removeCompletedCleanup(id, expected: marked, completed: checkpoint)
             return records.filter { $0.id != id }
+        }, onFailure: { failure in
+            // 描述已移除，后续刷新和排队都不能再把该任务当成待恢复记录。
+            guard failure is TransferRecoveryStore.CheckpointRetained else { return }
+            self.verified[id] = nil
+            self.records.removeAll { $0.id == id }
         }).value
     }
 

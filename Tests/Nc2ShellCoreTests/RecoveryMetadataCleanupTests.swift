@@ -3,6 +3,43 @@ import Darwin
 @testable import Nc2ShellCore
 
 final class RecoveryMetadataCleanupTests: XCTestCase {
+    func testCompletedCleanupRequiresMatchingEvidenceBeforeRemovingEitherFile() throws {
+        for state in ["missing", "unconfirmed", "anotherTask", "locked"] {
+            try fixture { store, task in
+                let checkpoint = try store.checkpoint(for: task)
+                try store.markCleanupStarted(task.id)
+                let marked = try XCTUnwrap(store.load().first)
+                switch state {
+                case "missing": try FileManager.default.removeItem(at: checkpoint.fileURL)
+                case "unconfirmed": break
+                case "anotherTask": try checkpoint.markCleanupStarted(.init(taskID: UUID(), items: []))
+                default:
+                    try checkpoint.markCleanupStarted(.init(taskID: task.id, items: []))
+                    try checkpoint.begin()
+                }
+                defer { if state == "locked" { checkpoint.end() } }
+                let before = try? Data(contentsOf: checkpoint.fileURL)
+                XCTAssertThrowsError(try store.removeCompletedCleanup(task.id), state)
+                XCTAssertEqual(try store.load(), [marked], state)
+                XCTAssertEqual(try? Data(contentsOf: checkpoint.fileURL), before, state)
+            }
+        }
+    }
+
+    func testCleanupFinalizationWillNotAdoptARewrittenCheckpoint() throws {
+        try fixture { store, task in
+            let checkpoint = try store.checkpoint(for: task)
+            let marked = try store.markCleanupStarted(task.id, expected: task)
+            try checkpoint.markCleanupStarted(.init(taskID: task.id, items: []))
+            // 即便外部写回的 JSON 能解码为同一任务，收尾也不能替换本次执行时的证据。
+            let changed = try Data(contentsOf: checkpoint.fileURL) + Data("\n".utf8)
+            try changed.write(to: checkpoint.fileURL, options: .atomic)
+            XCTAssertThrowsError(try store.removeCompletedCleanup(task.id, expected: marked, completed: checkpoint))
+            XCTAssertEqual(try store.load(), [marked])
+            XCTAssertEqual(try Data(contentsOf: checkpoint.fileURL), changed)
+        }
+    }
+
     func testOrphanPreviewAndRemovalPreserveLockDirectoryAndUserFiles() throws {
         try fixture { store, task in
             let checkpoint = store.checkpointURL(for: task.id)

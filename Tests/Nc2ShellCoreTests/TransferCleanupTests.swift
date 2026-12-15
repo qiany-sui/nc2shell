@@ -24,8 +24,23 @@ final class TransferCleanupTests: XCTestCase {
             try save(child, checkpoint)
             var replaced = fileSnapshot; replaced.digest = "replacement"
             let item = TransferCleanupPlan.Item(path: child.target, remote: true, snapshot: replaced, localDevice: nil)
-            try checkpoint.markCleanupStarted(.init(taskID: task.id, items: [item]))
+            let parent = TransferCleanupPlan.Item(path: root.temporary, remote: true, snapshot: .init(directory: true), localDevice: nil)
+            try checkpoint.markCleanupStarted(.init(taskID: task.id, items: [parent, item]))
             XCTAssertThrowsError(try checkpoint.cleanupRoots(for: task), "清单不能替换已完成内容的result")
+        }
+    }
+
+    func testSavedIntentCannotOmitStagingParentOfAnOtherwiseValidFile() throws {
+        try fixture { task, checkpoint in
+            var root = try bind(task, checkpoint, directory: true)
+            root = replacingSnapshot(root, directorySnapshot(["child": fileSnapshot])); root.phase = .copying
+            try save(root, checkpoint)
+            var child = record(checkpoint, source: root.source + "/child", requested: root.temporary + "/child", snapshot: fileSnapshot)
+            child.phase = .complete; child.result = fileSnapshot
+            try save(child, checkpoint)
+            let item = TransferCleanupPlan.Item(path: child.target, remote: true, snapshot: fileSnapshot, localDevice: nil)
+            try checkpoint.markCleanupStarted(.init(taskID: task.id, items: [item]))
+            XCTAssertThrowsError(try checkpoint.cleanupRoots(for: task))
         }
     }
 

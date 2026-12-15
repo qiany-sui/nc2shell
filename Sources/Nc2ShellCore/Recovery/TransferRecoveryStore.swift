@@ -105,12 +105,33 @@ public struct RecoverableTransfer: Codable, Identifiable, Equatable, Sendable {
             }
         }
     }
+
+    func validateCheckpointPresence(_ present: Bool) throws {
+        guard !present else { return }
+        if cleanupStartedAt != nil {
+            throw ProfileError("任务检查点已丢失，无法确认半成品是否已清理。请先核对原路径，再按需选择“移除记录”。移除记录会保留剩余文件。")
+        }
+        if requiresCheckpoint { throw ProfileError("任务检查点已丢失，不能重新开始，请检查恢复资料。") }
+    }
 }
 
 public struct TransferRecoveryStore: Sendable {
     public let directoryURL: URL
+    private let removeCleanupFile: @Sendable (URL) throws -> Void
 
-    public init(directoryURL: URL) { self.directoryURL = directoryURL }
+    public init(directoryURL: URL) {
+        self.init(directoryURL: directoryURL) { file in
+            // 只移除单个元数据文件，路径在复核后变为目录时也不能递归删除。
+            guard Darwin.unlink(file.path) == 0 else {
+                throw ProfileError("无法移除 \(file.lastPathComponent)，\(String(cString: strerror(errno)))")
+            }
+        }
+    }
+
+    init(directoryURL: URL, removeCleanupFile: @escaping @Sendable (URL) throws -> Void) {
+        self.directoryURL = directoryURL
+        self.removeCleanupFile = removeCleanupFile
+    }
 
     public static var standard: TransferRecoveryStore {
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -220,9 +241,7 @@ public struct TransferRecoveryStore: Sendable {
     }
 
     public func requireCheckpoint(for task: RecoverableTransfer) throws {
-        if task.requiresCheckpoint, try !exists(checkpointURL(for: task.id), as: .typeRegular) {
-            throw ProfileError("任务检查点已丢失，不能重新开始，请检查恢复资料。")
-        }
+        try task.validateCheckpointPresence(exists(checkpointURL(for: task.id), as: .typeRegular))
     }
 
     public func checkpoint(for task: RecoverableTransfer, onReusedBytes: @escaping @Sendable (UInt64) -> Void = { _ in }) throws -> TransferCheckpoint {
@@ -278,22 +297,31 @@ public struct TransferRecoveryStore: Sendable {
         }
     }
 
+    /// 仅在本次 executeCleanup 成功返回后调用。持久化的删除清单不能证明清理已完成。
     public func removeCompletedCleanup(_ id: UUID) throws {
-        try removeCompletedCleanup(id, expected: nil)
+        try removeCompletedCleanup(id, expected: nil, completed: nil)
     }
 
-    package func removeCompletedCleanup(_ id: UUID, expected: RecoverableTransfer?) throws {
+    package struct CheckpointRetained: LocalizedError {
+        let reason: String
+        package var errorDescription: String? { "半成品已清理，任务记录已移除，但本机检查点未能移除。\n\(reason)" }
+    }
+
+    package func removeCompletedCleanup(_ id: UUID, expected: RecoverableTransfer?, completed: TransferCheckpoint?) throws {
         try withMetadataLock(id) {
-            guard try checkedTask(id, expected: expected).cleanupStartedAt != nil else {
-                throw ProfileError("任务尚未明确放弃续传。")
-            }
-            let checkpoint = try TransferCheckpoint(fileURL: checkpointURL(for: id))
-            try checkpoint.begin(); defer { checkpoint.end() }
-            if try exists(checkpoint.fileURL, as: .typeRegular) {
-                guard checkpoint.cleanupPlan != nil else { throw ProfileError("缺少清理完成的记录。") }
-                try FileManager.default.removeItem(at: checkpoint.fileURL)
-            }
-            try FileManager.default.removeItem(at: taskDirectory(id).appendingPathComponent("task.json"))
+            let task = try checkedTask(id, expected: expected)
+            guard task.cleanupStartedAt != nil else { throw ProfileError("任务尚未明确放弃续传。") }
+            let file = checkpointURL(for: id).standardizedFileURL
+            let checkpoint = try completed ?? TransferCheckpoint(fileURL: file)
+            guard checkpoint.fileURL.path.utf8.elementsEqual(file.path.utf8) else { throw ProfileError("清理任务的检查点位置不匹配。") }
+            try checkpoint.begin(requiringUnchanged: true); defer { checkpoint.end() }
+            try requireCheckpoint(for: task)
+            guard checkpoint.cleanupPlan != nil else { throw ProfileError("缺少已确认的清理清单。") }
+            _ = try checkpoint.cleanupRoots(for: task)
+            // 任务描述先撤下。两次删除之间中断时只留下可在本机复核的孤立检查点。
+            try removeCleanupFile(taskDirectory(id).appendingPathComponent("task.json"))
+            do { try removeCleanupFile(file) }
+            catch { throw CheckpointRetained(reason: error.localizedDescription) }
         }
     }
 

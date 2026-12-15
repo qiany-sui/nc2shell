@@ -4,7 +4,7 @@ import Nc2ShellCore
 
 @MainActor
 final class TransferCleanupController: ObservableObject {
-    enum Phase { case idle, inspecting, ready, deleting, cancelling, done, failed }
+    enum Phase { case idle, inspecting, ready, deleting, cancelling, done, checkpointRetained, failed }
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var plan: TransferCleanupPlan?
     @Published private(set) var record: RecoverableTransfer?
@@ -75,8 +75,11 @@ final class TransferCleanupController: ObservableObject {
                 guard !operation.cancelled else { throw CancellationError() }
                 try await operation.client.executeCleanup(task: ticket.record, checkpoint: checkpoint, expectedPlan: plan)
                 guard !operation.cancelled else { throw CancellationError() }
-                try await ticket.manager.completeCleanup(ticket, marked: marked)
+                try await ticket.manager.completeCleanup(ticket, marked: marked, checkpoint: checkpoint)
                 phase = .done; release(operation)
+            } catch let warning as TransferRecoveryStore.CheckpointRetained {
+                error = "\(warning.localizedDescription)\n请在“传输管理”中选择“清理本地恢复资料…”，核对后移除检查点。"
+                phase = .checkpointRetained; release(operation)
             } catch { fail(operation, error: error) }
         }
     }

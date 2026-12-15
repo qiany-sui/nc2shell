@@ -74,6 +74,9 @@ extension TransferEngine {
             try transport.uploadPayload(file, handle: handle, offset: offset, confirmed: confirmed)
         case (.remote(let handle), .local(let file)):
             try transport.readPayload(handle, offset: offset, limit: record.sourceSnapshot.size) { start, data in
+                try transport.waitUntilResumed()
+                // 文件可以被原样移回同名目录，仅核对打开的句柄无法发现祖先目录已被替换。
+                try journal.requireDownloadDirectories(using: storage)
                 try storage.write(data, to: file, offset: start, localPath: record.temporary, identity: record.localTemporaryIdentity, synchronize: journal.checkpoint != nil)
                 try confirmed(start, data)
             }

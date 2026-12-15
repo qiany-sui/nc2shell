@@ -150,10 +150,11 @@ struct RemoteFileSystem: Sendable {
         }
     }
 
-    func requireSelected(_ file: RemoteFile, current: RemoteFile, at path: String) throws {
-        guard file.kind == .file || file.kind == .directory else { throw SFTPError.message("暂不操作符号链接或特殊文件。") }
-        // 文件夹中的增删会改变目录属性，目录仍按类型检查，普通文件增加已知属性比对。
-        guard file.kind == .directory ? current.kind == .directory : matchesSelectedAttributes(file, current: current) else {
+    private func requireSelected(_ file: RemoteFile, current: RemoteFile, at path: String, allowLink: Bool = false) throws {
+        guard file.kind == .file || file.kind == .directory || (allowLink && file.kind == .symbolicLink) else {
+            throw SFTPError.message("暂不操作符号链接或特殊文件。")
+        }
+        guard matchesSelectedAttributes(file, current: current) else {
             throw SFTPError.message("远程项目已变化，请刷新后重新确认：\(path)")
         }
     }
@@ -170,11 +171,12 @@ struct RemoteFileSystem: Sendable {
         guard depth < 64 else { throw SFTPError.message("文件夹嵌套超过 64 层。") }
         try requireDirectory((path as NSString).deletingLastPathComponent)
         let entry = try stat(path)
-        if let selected { try requireSelected(selected, current: entry, at: path) }
+        // 只在进入时比对目录快照，删除子项本身就可能改变父目录的大小和时间。
+        if let selected { try requireSelected(selected, current: entry, at: path, allowLink: depth > 0) }
         if entry.kind == .directory {
             try requireDirectory(path)
             for child in try readDirectory(path) {
-                try deleteTree(RemoteFile.join(path, child.name), depth: depth + 1)
+                try deleteTree(RemoteFile.join(path, child.name), depth: depth + 1, selected: child)
             }
             try requireDirectory(path)
             try remove(path, directory: true)

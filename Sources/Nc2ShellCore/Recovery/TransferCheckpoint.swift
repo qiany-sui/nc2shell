@@ -60,6 +60,15 @@ public final class TransferCheckpoint: @unchecked Sendable {
         var skipped: Int = 0
         var temporary: String { Self.join(Self.parent(target), ".nc2shell-\(upload ? "upload" : "download")-\(id.uuidString)") }
         var backup: String { Self.join(Self.parent(target), ".nc2shell-backup-\(id.uuidString)") }
+
+        func downloadDirectoryIdentity() throws -> LocalIdentity {
+            // 旧任务没有创建时的证据，不能用续传或清理时看到的同名目录补录。
+            guard let localTemporaryIdentity else {
+                throw SFTPError.message("缺少下载暂存目录的原始身份，已保留现场，请核对后重新下载：\(temporary)")
+            }
+            return localTemporaryIdentity
+        }
+
         func validateTarget() throws {
             let samePath = requested.utf8.elementsEqual(target.utf8)
             if choice != .keepBoth {
@@ -135,7 +144,7 @@ public final class TransferCheckpoint: @unchecked Sendable {
     }
 
     func validate(for task: RecoverableTransfer) throws {
-        guard !task.requiresCheckpoint || original != nil else { throw SFTPError.message("任务检查点已丢失，不能重新开始。") }
+        try task.validateCheckpointPresence(original != nil)
         guard task.attributes == attributes else { throw SFTPError.message("传输属性选项与检查点不匹配。") }
         requestedAttributes = task.attributes
     }
@@ -145,12 +154,15 @@ public final class TransferCheckpoint: @unchecked Sendable {
         String(data: try! JSONEncoder().encode([upload ? "upload" : "download", source, requested]), encoding: .utf8)!
     }
 
-    func begin() throws {
+    func begin(requiringUnchanged: Bool = false) throws {
         guard lock.try() else { throw SFTPError.message("此续传记录正在使用。") }
         do {
             try validateParent()
             fileLock = try RecoveryFileLock(fileURL.appendingPathExtension("lock"))
-            try reload()
+            if requiringUnchanged {
+                // 收尾时只接受刚才实际执行过的那份资料，不能重新载入另一份删除意图。
+                guard try readData() == original else { throw SFTPError.message("清理期间检查点已变化，请重新检查。") }
+            } else { try reload() }
         } catch { end(); throw error }
     }
 
@@ -237,6 +249,8 @@ public final class TransferCheckpoint: @unchecked Sendable {
         if let plan = document.cleanupPlan {
             guard plan.taskID == task.id, Set(plan.items.map(\.path)).count == plan.items.count else { throw SFTPError.message("清理清单的任务或项目标识无效。") }
             let evidence = try cleanupEvidence(for: roots)
+            // 持久化的是原始完整意图；重试时项目可以已不存在，但清单不能漏掉父目录证据。
+            guard plan.items.count == evidence.count else { throw SFTPError.message("清理清单与原始暂存范围不匹配。") }
             for item in plan.items {
                 guard item.remote == upload, let original = evidence[item.path.pathBytes] else { throw SFTPError.message("清理清单超出任务暂存范围：\(item.path)") }
                 try original.validate(item)

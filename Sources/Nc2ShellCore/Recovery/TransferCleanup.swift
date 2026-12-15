@@ -10,6 +10,11 @@ public struct TransferCleanupPlan: Codable, Equatable {
         let snapshot: TransferCheckpoint.Snapshot
         let localDevice: UInt64?
 
+        func matchesLocalIdentity(_ identity: TransferCheckpoint.LocalIdentity?) -> Bool {
+            guard let identity else { return false }
+            return identity.device == localDevice && identity.inode == snapshot.inode
+        }
+
         public static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.path.utf8.elementsEqual(rhs.path.utf8) && lhs.remote == rhs.remote &&
                 lhs.snapshot == rhs.snapshot && lhs.localDevice == rhs.localDevice
@@ -21,14 +26,15 @@ public struct TransferCleanupPlan: Codable, Equatable {
 }
 
 enum CleanupEvidence {
-    case directory
+    case directory(TransferCheckpoint.LocalIdentity?)
     case copying(TransferCheckpoint.Record)
     case completed(TransferCheckpoint.Snapshot)
 
     func validate(_ item: TransferCleanupPlan.Item) throws {
         let valid: Bool
         switch self {
-        case .directory: valid = item.isDirectory
+        case .directory(let identity):
+            valid = item.isDirectory && (item.remote || item.matchesLocalIdentity(identity))
         case .completed(var snapshot):
             snapshot.children = nil
             var proposed = item.snapshot
@@ -36,8 +42,7 @@ enum CleanupEvidence {
             valid = snapshot == proposed
         case .copying(let record):
             let size = item.snapshot.size
-            let identityMatches = record.upload || (record.localTemporaryIdentity != nil &&
-                record.localTemporaryIdentity?.inode == item.snapshot.inode && record.localTemporaryIdentity?.device == item.localDevice)
+            let identityMatches = record.upload || item.matchesLocalIdentity(record.localTemporaryIdentity)
             let prefixMatches = size != record.offset || record.offset == 0 || item.snapshot.digest == record.prefixDigest
             let sourceMatches = size != record.sourceSnapshot.size || record.sourceSnapshot.digest == nil || item.snapshot.digest == record.sourceSnapshot.digest
             valid = !item.isDirectory && size != nil && size! >= record.offset && size! <= (record.sourceSnapshot.size ?? 0) &&
@@ -69,7 +74,12 @@ extension TransferCheckpoint {
             switch record.phase {
             case .complete: if inside, let snapshot = record.result { try result(snapshot, path: record.target, depth: 0) }
             case .copying:
-                paths[record.temporary.pathBytes] = record.sourceSnapshot.directory ? .directory : .copying(record)
+                if record.sourceSnapshot.directory {
+                    let identity = record.upload ? nil : try record.downloadDirectoryIdentity()
+                    paths[record.temporary.pathBytes] = .directory(identity)
+                } else {
+                    paths[record.temporary.pathBytes] = .copying(record)
+                }
                 for child in cleanupChildren(of: record) { try visit(child, inside: true) }
             case .merging: for child in cleanupChildren(of: record) { try visit(child, inside: false) }
             case .prepared, .skipped: break
