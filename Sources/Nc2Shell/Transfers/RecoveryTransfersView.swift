@@ -19,16 +19,29 @@ struct RecoveryTransfersView: View {
                 }.buttonStyle(.plain).font(.system(size: 13))
                 Spacer()
             }
+            if !recovery.issues.isEmpty {
+                Label("\(recovery.issues.count) 条恢复记录异常，原文件已保留", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+            }
             if let error = recovery.error {
                 Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
                 Button("查看恢复资料位置") { NSWorkspace.shared.open(recovery.store.directoryURL) }
             }
             if expanded {
             HStack {
-                Button("清理本地恢复资料…") { showingMetadataCleanup = true }
+                Button("清理本地恢复资料…") { showingMetadataCleanup = true }.disabled(recovery.error != nil)
                 Button("刷新恢复记录") { recovery.refresh() }
             }.font(.system(size: 12)).buttonStyle(.borderless)
-            if recovery.pendingRecords.isEmpty, recovery.error == nil {
+            ForEach(recovery.issues.values.sorted { $0.path < $1.path }) { issue in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(issue.reason)
+                    Text(issue.path).foregroundStyle(.secondary).textSelection(.enabled)
+                    Button("在 Finder 中显示") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: issue.path)])
+                    }.buttonStyle(.borderless)
+                }.font(.caption)
+            }
+            if recovery.pendingRecords.isEmpty, recovery.issues.isEmpty, recovery.error == nil {
                 Text("暂无待恢复任务").font(.caption).foregroundStyle(.secondary)
             } else if !recovery.pendingRecords.isEmpty {
                 Text("续传前会校验来源与已有内容，校验期间进度可能暂时不变。")
@@ -43,14 +56,16 @@ struct RecoveryTransfersView: View {
             TransferCleanupView(controller: session.files.cleanup)
         }
         .sheet(isPresented: $showingMetadataCleanup) { RecoveryMetadataCleanupView(manager: recovery) }
-        .onAppear { expanded = !recovery.pendingRecords.isEmpty }
+        .onAppear { expanded = !recovery.pendingRecords.isEmpty || !recovery.issues.isEmpty || recovery.error != nil }
+        .onChange(of: recovery.issues.count) { old, new in if new > old { expanded = true } }
+        .onChange(of: recovery.error) { _, error in if error != nil { expanded = true } }
         .onChange(of: recovery.pendingRecords.count) { old, new in if new > old { expanded = true } }
     }
 
     private func recoveryRow(_ record: RecoverableTransfer) -> some View {
         let profile = savedProfile(for: record)
         let session = connectedSession(for: record)
-        let connecting = connectionInProgress(for: record)
+        let connecting = profile.map { !model.canConnect($0) } ?? false
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Image(systemName: record.direction == .upload ? "arrow.up.doc" : "arrow.down.doc")
@@ -69,18 +84,17 @@ struct RecoveryTransfersView: View {
                         session.files.prepareCleanup(record.id, manager: recovery)
                         if let error = session.files.error { model.errorMessage = error }
                         else { cleanupSession = session }
-                    }.disabled(confirmingID != nil || !session.files.canTransfer)
+                    }.disabled(confirmingID != nil || recovery.error != nil || !session.files.canTransfer)
                 } else if profile != nil {
                     Button(connecting ? "正在连接…" : "连接服务器") {
                         // 点击时重查，避免界面刷新前与已有认证或自动重连重复建连。
-                        guard !connectionInProgress(for: record), connectedSession(for: record) == nil,
-                              let profile = savedProfile(for: record) else { return }
+                        guard connectedSession(for: record) == nil, let profile = savedProfile(for: record) else { return }
                         model.connect(profile)
                     }
                         .disabled(connecting)
                 }
                 Button("移除记录…", role: .destructive) { remove(record) }
-                    .disabled(confirmingID != nil)
+                    .disabled(confirmingID != nil || recovery.error != nil)
             }
             Text("\(profile?.name ?? "原服务器") · \(serverDescription(record))")
                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -113,12 +127,6 @@ struct RecoveryTransfersView: View {
 
     private func savedProfile(for record: RecoverableTransfer) -> ConnectionProfile? {
         model.profiles.first { record.account.matches($0) }
-    }
-
-    private func connectionInProgress(for record: RecoverableTransfer) -> Bool {
-        model.sessions.contains {
-            record.account.matches($0.profile) && ($0.state == .connecting || $0.state == .reconnecting)
-        }
     }
 
     private func connectedSession(for record: RecoverableTransfer) -> TerminalSession? {

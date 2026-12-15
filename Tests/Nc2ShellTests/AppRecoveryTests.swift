@@ -18,7 +18,7 @@ final class AppRecoveryTests: XCTestCase {
                                                roots: [.init(localPath: "/local/a", remotePath: "/remote/a")]))
         let second = try manager.register(.init(account: .init(profile: profile), name: "writer 2", direction: .upload,
                                                 roots: [.init(localPath: "/local/b", remotePath: "/remote/b")]))
-        let session = model.connect(profile)
+        let session = try XCTUnwrap(model.connect(profile))
         XCTAssertFalse(model.workspace.hasRunningSessions)
         var callbacks = 0
         model.lifecycle.onAllWorkEnded = {
@@ -82,6 +82,48 @@ final class AppRecoveryTests: XCTestCase {
         await drainMainQueue()
         XCTAssertEqual(callbacks, 1)
         XCTAssertFalse(model.lifecycle.hasActiveWork)
+    }
+
+    @MainActor
+    func testExitWaitsForSettingsAndBookmarksWithoutPublishingHalfSavedChanges() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
+        let terminal = TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json"))
+        let environment = makeTestEnvironment()
+        let model = AppModel(connectionSnapshot: .read(store), settings: .init(terminal.configuration), environment: environment)
+        let bookmarks = environment.directoryBookmarks
+        let profile = ConnectionProfile(name: "bookmarks", host: "test.invalid")
+        var changed = model.preferences
+        changed.fontSize = 21
+        let transfer = TransferPreferences(maxConcurrentTransfers: 3)
+        ConfigurationIO.queue.suspend()
+        var suspended = true
+        defer { if suspended { ConfigurationIO.queue.resume() } }
+        let write = Task { try await model.saveSettings(terminal: changed, transfer: transfer) }
+        let bookmark = Task { try await bookmarks.toggle("/captured", profile: profile) }
+        try await eventually { model.isSavingConfiguration && bookmarks.isSaving }
+        await assertConfigurationRejected { try await bookmarks.toggle("/later", profile: profile) }
+        await assertConfigurationRejected { try await model.saveSettings(terminal: .init(), transfer: .init()) }
+        XCTAssertTrue(bookmarks.bookmarks.isEmpty)
+        XCTAssertEqual(model.preferences, TerminalPreferences())
+        XCTAssertEqual(model.transferSettings.preferences, TransferPreferences())
+        var replies = 0
+        model.lifecycle.onAllWorkEnded = {
+            replies += 1
+            XCTAssertEqual(bookmarks.paths(for: profile), ["/captured"])
+            XCTAssertEqual(model.preferences, changed)
+            XCTAssertEqual(model.transferSettings.preferences, transfer)
+        }
+        model.lifecycle.disconnectAll()
+        XCTAssertEqual(replies, 0)
+        ConfigurationIO.queue.resume()
+        suspended = false
+        try await write.value
+        try await bookmark.value
+        XCTAssertEqual(replies, 1)
+        XCTAssertFalse(model.lifecycle.hasActiveWork)
+        XCTAssertEqual(try terminal.load(), changed)
     }
 
     @MainActor

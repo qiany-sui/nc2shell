@@ -21,7 +21,7 @@ final class TransferSettingsTests: XCTestCase {
         }
     }
 
-    func testSavePersistsPreferencesAndUpdatesExistingSharedLimiter() throws {
+    func testSavePersistsPreferencesAndUpdatesExistingSharedLimiter() async throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = TransferPreferencesStore(fileURL: root.appendingPathComponent("transfer-settings.json"))
@@ -34,7 +34,7 @@ final class TransferSettingsTests: XCTestCase {
         try activeLimiter.acquire(bytes: 32 * 1024, direction: .upload, check: {})
         try activeLimiter.acquire(bytes: 32 * 1024, direction: .download, check: {})
         let changed = TransferPreferences(maxConcurrentTransfers: 4)
-        try model.saveSettings(terminal: model.preferences, transfer: changed)
+        try await model.saveSettings(terminal: model.preferences, transfer: changed)
         XCTAssertNil(controller.error)
         XCTAssertEqual(controller.preferences, changed)
         XCTAssertEqual(try store.load(), changed)
@@ -45,7 +45,7 @@ final class TransferSettingsTests: XCTestCase {
         XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 0.2)
     }
 
-    func testInvalidSavePreservesCurrentPreferencesAndFile() throws {
+    func testInvalidSavePreservesCurrentPreferencesAndFile() async throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = TransferPreferencesStore(fileURL: root.appendingPathComponent("transfer-settings.json"))
@@ -55,12 +55,12 @@ final class TransferSettingsTests: XCTestCase {
         let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                                 settingsStore: .init(fileURL: root.appendingPathComponent("terminal.json")),
                                 transferSettings: controller)
-        XCTAssertThrowsError(try model.saveSettings(terminal: model.preferences, transfer: .init(uploadLimitKiB: -1)))
+        await assertConfigurationRejected { try await model.saveSettings(terminal: model.preferences, transfer: .init(uploadLimitKiB: -1)) }
         XCTAssertEqual(controller.preferences, original)
         XCTAssertEqual(try store.load(), original)
     }
 
-    func testCorruptSettingsExposeErrorAndCannotBeOverwritten() throws {
+    func testCorruptSettingsExposeErrorAndCannotBeOverwritten() async throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -73,7 +73,7 @@ final class TransferSettingsTests: XCTestCase {
                                 transferSettings: controller)
         XCTAssertNotNil(controller.error)
         XCTAssertEqual(controller.preferences, TransferPreferences())
-        XCTAssertThrowsError(try model.saveSettings(terminal: model.preferences, transfer: .init(maxConcurrentTransfers: 1)))
+        await assertConfigurationRejected { try await model.saveSettings(terminal: model.preferences, transfer: .init(maxConcurrentTransfers: 1)) }
         XCTAssertEqual(try Data(contentsOf: store.fileURL), bytes)
         XCTAssertEqual(controller.preferences, TransferPreferences())
     }

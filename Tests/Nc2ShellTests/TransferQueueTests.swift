@@ -6,6 +6,54 @@ import Nc2ShellCore
 
 final class TransferQueueTests: XCTestCase {
     @MainActor
+    func testPreparingPathsRetainsRecoveryAndDefersCompletionUntilCancellationOrDisconnectSettles() async throws {
+        for disconnect in [false, true] {
+            let environment = makeTestEnvironment()
+            let manager = environment.recovery
+            let files = RemoteFilesModel(environment: environment)
+            let profile = ConnectionProfile(name: "paths", host: "test.invalid", username: "test")
+            var clients = 0, replies = 0
+            files.directory.connect(profile: profile, initialDirectory: nil) {
+                clients += 1
+                throw ProfileError("隔离测试禁止 SFTP")
+            }
+            // 连接本身会先请求一次目录列表，后续不应创建用于传输的通道。
+            try await eventually { !files.isLoading }
+            XCTAssertEqual(clients, 1)
+            let initial = clients
+            let root = manager.store.directoryURL.deletingLastPathComponent()
+            let paths = [RecoverableTransfer.Root(localPath: root.appendingPathComponent("local").path, remotePath: "/remote")]
+            TransferPaths.queue.suspend()
+            var suspended = true
+            defer {
+                if suspended { TransferPaths.queue.resume() }
+                files.disconnect()
+            }
+            files.scheduler.submit(name: "paths", direction: .download, roots: paths) { error in
+                XCTAssertNotNil(error)
+                replies += 1
+            }
+            let item = try XCTUnwrap(files.transferItems.first)
+            await manager.waitForUpdates()
+            XCTAssertEqual(manager.activeIDs, [item.recoveryID])
+            if disconnect { files.disconnect() }
+            else { files.cancelQueuedTransfer(item.id) }
+            XCTAssertEqual(item.state, disconnect ? .failed : .cancelled)
+            XCTAssertEqual(replies, 0)
+            XCTAssertEqual(clients, initial)
+            XCTAssertFalse(TransferPathReservations.shared.isIdle)
+            XCTAssertFalse(TransferPathReservations.shared.acquireExclusive(id: UUID()))
+            XCTAssertEqual(manager.activeIDs, [item.recoveryID])
+            TransferPaths.queue.resume()
+            suspended = false
+            try await eventually { replies == 1 && manager.activeIDs.isEmpty && TransferPathReservations.shared.isIdle }
+            XCTAssertEqual(clients, initial)
+            XCTAssertEqual(manager.pendingRecords.map(\.id), [item.recoveryID])
+            XCTAssertEqual(replies, 1)
+        }
+    }
+
+    @MainActor
     func testTransferConfirmationsRejectRefreshedDirectory() async throws {
         try await checkStaleTransferConfirmations(roundTrip: false)
     }

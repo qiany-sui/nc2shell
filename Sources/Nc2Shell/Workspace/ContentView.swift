@@ -68,8 +68,7 @@ struct ContentView: View {
             if !visible, let session = model.selectedSession { model.workspace.focus(session.id) }
         }
         .sheet(item: $model.editor) { profile in
-            ConnectionEditor(profile: profile, hasTemporaryPassword: model.hasTemporaryPassword(for: profile),
-                             onSave: model.saveConnection)
+            ConnectionEditor(profile: profile, model: model)
         }
         .sheet(isPresented: $model.settingsPresented, onDismiss: {
             if let session = model.selectedSession { model.workspace.focus(session.id) }
@@ -176,13 +175,39 @@ struct ContentView: View {
             if let error = model.storageError {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(error).font(.caption).foregroundStyle(.red)
-                    Button("查看配置文件") { model.revealConfiguration() }
+                    HStack {
+                        Button("重新载入") { Task { await model.reloadConnections() } }.disabled(model.isSavingConfiguration)
+                        Button("查看配置文件") { model.revealConfiguration() }
+                    }
                 }.padding(12)
+            } else if !model.pendingCredentials.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("上次保存未完成，以下账户已暂停自动填入。可手动登录，或重新输入并记住密码。")
+                        .foregroundStyle(.orange)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(model.pendingCredentials, id: \.self) { account in
+                                let profile = model.profiles.first { $0.account == account }
+                                Text(verbatim: "\(profile?.name ?? "未关联连接") · \(account.credentialProfile.destination):\(account.port)")
+                                    .textSelection(.enabled)
+                                HStack {
+                                    if var profile {
+                                        Button("重新输入…") {
+                                            profile.rememberPassword = true
+                                            model.editor = profile
+                                        }
+                                    }
+                                    Button("清除…") { model.confirmClearing(account) }
+                                }
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(maxHeight: 120)
+                }.font(.caption).padding(12).disabled(model.isSavingConfiguration)
             }
             Rectangle().fill(WorkspaceAppearance.line).frame(height: 1)
             HStack {
                 Button(action: model.newConnection) { Label("新建连接", systemImage: "plus").font(.system(size: 15)) }
-                    .buttonStyle(.plain).disabled(model.storageError != nil)
+                    .buttonStyle(.plain).disabled(!model.canPerform(.newConnection))
                 Spacer()
                 Button(action: model.showSettings) { Image(systemName: "gearshape") }
                     .buttonStyle(WorkspaceIconButton()).buttonToolTip("设置")
@@ -193,7 +218,7 @@ struct ContentView: View {
 
     private func connectionRow(_ profile: ConnectionProfile) -> some View {
         let connected = model.sessions.contains { $0.profile.id == profile.id && $0.state == .connected }
-        let pending = model.sessions.last { $0.profile.id == profile.id && ($0.state == .connecting || $0.state == .reconnecting) }
+        let pending = model.pendingConnection(for: profile.id)
         let selected = model.selectedProfileID == profile.id
         let active = model.selectedSession?.profile.id == profile.id
         let compact = model.sidebarWidth < 280
@@ -227,12 +252,8 @@ struct ContentView: View {
                         .buttonToolTip("切换已有会话").accessibilityLabel("切换已有会话")
                         .accessibilityValue("\(openTabs) 个已打开标签")
                 }
-                Button {
-                    // 连点可能早于界面刷新，执行时再次检查当前状态。
-                    guard !model.sessions.contains(where: { $0.profile.id == profile.id && ($0.state == .connecting || $0.state == .reconnecting) }) else { return }
-                    model.connect(profile)
-                } label: { Image(systemName: "play").font(.system(size: 15)) }
-                    .buttonStyle(WorkspaceIconButton()).disabled(pending != nil)
+                Button { model.connect(profile) } label: { Image(systemName: "play").font(.system(size: 15)) }
+                    .buttonStyle(WorkspaceIconButton()).disabled(!model.canConnect(profile))
                 .buttonToolTip("新建会话").accessibilityLabel("为 \(profile.name) 新建会话")
                 Menu { connectionMenu(profile) } label: { Image(systemName: "ellipsis").font(.system(size: 16)) }
                     .menuStyle(.button).buttonStyle(WorkspaceIconButton()).menuIndicator(.hidden)
@@ -249,25 +270,19 @@ struct ContentView: View {
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
                 model.selectedProfileID = profile.id
-                // 双击与连接按钮遵循同一规则，不能重复创建仍在认证的会话。
-                guard !model.sessions.contains(where: { $0.profile.id == profile.id && ($0.state == .connecting || $0.state == .reconnecting) }) else { return }
                 model.connect(profile)
             }
             .onTapGesture { model.selectedProfileID = profile.id }
     }
 
     @ViewBuilder private func connectionMenu(_ profile: ConnectionProfile) -> some View {
-        Button("新建会话") {
-            // 菜单展开后状态仍可能变化，执行时再次检查，避免重复建连。
-            guard !model.sessions.contains(where: { $0.profile.id == profile.id && ($0.state == .connecting || $0.state == .reconnecting) }) else { return }
-            model.connect(profile)
-        }.disabled(model.sessions.contains { $0.profile.id == profile.id && ($0.state == .connecting || $0.state == .reconnecting) })
+        Button("新建会话") { model.connect(profile) }.disabled(!model.canConnect(profile))
         if model.sessions.contains(where: { $0.profile.id == profile.id }) {
             Button("关闭连接…") { model.closeConnections(profile) }
         }
-        Button("编辑连接…") { model.editor = profile }
+        Button("编辑连接…") { model.editor = profile }.disabled(model.isSavingConfiguration || model.storageError != nil)
         Divider()
-        Button("删除连接…", role: .destructive) { model.delete(profile) }
+        Button("删除连接…", role: .destructive) { model.delete(profile) }.disabled(model.isSavingConfiguration || model.storageError != nil)
     }
 
     private var workspaceHeader: some View {
@@ -286,7 +301,7 @@ struct ContentView: View {
                 .buttonStyle(WorkspaceIconButton()).padding(.horizontal, 4)
                 .buttonToolTip(model.workspaceAddTitle)
                 .accessibilityLabel(model.workspaceAddTitle)
-                .disabled(model.workspaceAddProfile == nil && model.storageError != nil)
+                .disabled(!(model.workspaceAddProfile.map(model.canConnect) ?? model.canPerform(.newConnection)))
             if !model.workspaces.isEmpty {
                 Menu {
                     ForEach(model.workspaces) { workspace in
@@ -320,14 +335,18 @@ struct ContentView: View {
                                 if AppModel.confirm(title: "断开当前连接？", detail: "前台运行的远程任务可能中断。", action: "断开") { session.disconnect() }
                             }
                         } else {
-                            Button("重新连接") { session.start() }
-                            Button("手动认证重新连接") { session.start(useRememberedPassword: false) }
+                            Button("重新连接") { model.reconnect(session) }.disabled(!model.canConnect(session.profile))
+                            Button("手动认证重新连接") { model.reconnect(session, useRememberedPassword: false) }
+                                .disabled(!model.canConnect(session.profile))
                         }
                         Button("关闭当前窗格") { model.close(session) }
                         Divider()
                     }
                     Button("传输管理与待恢复任务") { showTransfers.toggle() }
-                    if let profile = model.workspaceProfile { Button("编辑“\(profile.name)”连接…") { model.editor = profile } }
+                    if let profile = model.workspaceProfile {
+                        Button("编辑“\(profile.name)”连接…") { model.editor = profile }
+                            .disabled(model.isSavingConfiguration || model.storageError != nil)
+                    }
                 } label: { Image(systemName: "ellipsis").font(.system(size: 16)).frame(width: 32, height: 32) }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().foregroundStyle(WorkspaceAppearance.text).tint(WorkspaceAppearance.text)
                     .accessibilityLabel("更多工作区操作")
@@ -386,12 +405,12 @@ struct ContentView: View {
             guard let current = model.workspaces.first(where: { $0.id == workspace.id }),
                   let session = model.workspace.session(current.primarySessionID) else { return }
             model.connect(session.profile)
-        }
+        }.disabled(model.workspace.session(workspace.primarySessionID).map { !model.canConnect($0.profile) } ?? true)
         Button("重新连接") {
             guard let current = model.workspaces.first(where: { $0.id == workspace.id }),
                   let session = reconnectablePane(in: current) else { return }
             model.workspace.focus(session.id)
-            session.start()
+            model.reconnect(session)
         }.disabled(reconnectablePane(in: workspace) == nil)
         Divider()
         Button("关闭此标签") { model.closeWorkspace(workspace) }
@@ -404,7 +423,7 @@ struct ContentView: View {
     }
 
     private func reconnectablePane(in workspace: TerminalWorkspace) -> TerminalSession? {
-        let panes = workspace.sessionIDs.compactMap { model.workspace.session($0) }
+        let panes = workspace.sessionIDs.compactMap { model.workspace.session($0) }.filter { model.canConnect($0.profile) }
         return panes.first(where: { $0.state == .failed })
             ?? panes.first(where: { $0.state == .disconnected && $0.id == workspace.focusedSessionID })
             ?? panes.first(where: { $0.state == .disconnected })
@@ -451,14 +470,17 @@ struct ContentView: View {
                 .foregroundStyle(WorkspaceAppearance.secondary).textSelection(.enabled)
             if let profile = model.selectedProfile {
                 Button("连接服务器") { model.connect(profile) }.buttonStyle(.borderedProminent).controlSize(.large)
+                    .disabled(!model.canConnect(profile))
             } else {
                 Button("新建连接", action: model.newConnection).buttonStyle(.borderedProminent).controlSize(.large)
-                    .disabled(model.storageError != nil)
+                    .disabled(!model.canPerform(.newConnection))
             }
             let count = model.recovery.pendingRecords.count
             if count > 0 {
                 Button("查看 \(count) 项待恢复传输") { showTransfers = true }
-            } else if model.recovery.error != nil { Button("查看恢复记录错误") { showTransfers = true } }
+            } else if model.recovery.error != nil || !model.recovery.issues.isEmpty {
+                Button("查看恢复记录异常") { showTransfers = true }
+            }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

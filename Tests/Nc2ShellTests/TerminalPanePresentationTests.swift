@@ -8,7 +8,7 @@ final class TerminalPanePresentationTests: XCTestCase {
     @MainActor
     func testSplitTitleShowsVerifiedDirectoryForThePaneAndClearsItWhenFollowingIsSuspended() throws {
         let model = try makeModel()
-        let first = model.connect(.init(name: "目录测试", host: "example.test"))
+        let first = try XCTUnwrap(model.connect(.init(name: "目录测试", host: "example.test")))
         let second = try XCTUnwrap(model.split())
         let firstTitle = SplitPaneTitle(destination: first.profile.destination, files: first.files, selected: false, activate: {})
         let secondTitle = SplitPaneTitle(destination: second.profile.destination, files: second.files, selected: true, activate: {})
@@ -33,7 +33,7 @@ final class TerminalPanePresentationTests: XCTestCase {
     @MainActor
     func testUnfocusedPaneDimsWithoutLosingTerminalIdentityOrFocus() async throws {
         let model = try makeModel()
-        let first = model.connect(.init(name: "焦点测试", host: "example.test"))
+        let first = try XCTUnwrap(model.connect(.init(name: "焦点测试", host: "example.test")))
         let second = try XCTUnwrap(model.split())
         let firstTerminal = first.terminal, secondTerminal = second.terminal
         let window = makeWindow(for: model)
@@ -61,23 +61,23 @@ final class TerminalPanePresentationTests: XCTestCase {
     }
 
     @MainActor
-    func testFailureEditOpensLatestSavedProfileAndPreventsEditingAfterDeletion() throws {
+    func testFailureEditOpensLatestSavedProfileAndPreventsEditingAfterDeletion() async throws {
         let model = try makeModel()
         let profile = ConnectionProfile(name: "旧配置", host: "example.test")
-        model.save(profile)
-        let session = model.connect(profile)
+        await model.save(profile)
+        let session = try XCTUnwrap(model.connect(profile))
         XCTAssertEqual(session.state, .failed)
         var revised = profile
         revised.name = "最新配置"
         revised.host = "updated.test"
-        model.save(revised)
+        await model.save(revised)
         let actions = TerminalFailureButtons(model: model, session: session)
         XCTAssertEqual(actions.editableProfile, revised)
         actions.editConnection()
         XCTAssertEqual(model.editor, revised)
 
         model.editor = nil
-        model.deleteConfirmed(revised)
+        await model.deleteConfirmed(revised)
         actions.editConnection()
         XCTAssertNil(model.editor, "旧按钮操作必须重新核查配置是否存在")
         XCTAssertNil(actions.editableProfile)
@@ -90,8 +90,8 @@ final class TerminalPanePresentationTests: XCTestCase {
             return ["-G", "-F", "/dev/null", "-o", "NumberOfPasswordPrompts=7", "--", profile.destination]
         }
         let profile = ConnectionProfile(name: "认证测试", host: "example.test", username: "test-user")
-        model.save(profile, password: UUID().uuidString)
-        let session = model.connect(profile)
+        await model.save(profile, password: UUID().uuidString)
+        let session = try XCTUnwrap(model.connect(profile))
         XCTAssertEqual(session.state, .failed)
         XCTAssertTrue(session.statusText.contains("密码助手签名"))
         XCTAssertNotNil(session.temporaryPassword)

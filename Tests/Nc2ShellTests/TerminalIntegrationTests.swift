@@ -47,6 +47,75 @@ final class TerminalIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testConnectingBlocksDuplicateActionsButAllowsOtherProfilesAndLaterTabs() async throws {
+        let fixture = try loopbackFixture(), root = try temporaryDirectory()
+        let store = ConnectionStore(fileURL: root.appendingPathComponent("connections.json"))
+        let profile = fixture.profile("原连接"), other = fixture.profile("同地址另一配置")
+        try store.save([profile, other])
+        let model = makeTestApp(store: store, settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
+                                sessionFactory: { self.makeSession(fixture, profile: $0, environment: $1) })
+        defer { model.lifecycle.disconnectAll() }
+        let first = try XCTUnwrap(model.connect(profile))
+        XCTAssertEqual(first.state, .connecting)
+        XCTAssertFalse(model.canPerform(.connect))
+        model.perform(.connect)
+        _ = model.connect(try XCTUnwrap(model.workspaceAddProfile))
+        _ = model.connect(first.profile)
+        XCTAssertEqual(model.workspaces.count, 1)
+        XCTAssertTrue(model.selectedSession === first)
+        var edited = profile
+        edited.name = "尚未保存"
+        model.editor = edited
+        await assertConfigurationRejected { try await model.saveConnection(edited, password: nil, clearTemporaryPassword: false, connectAfterSaving: true) }
+        XCTAssertEqual(try store.load(), [profile, other])
+        XCTAssertEqual(model.editor, edited)
+        model.editor = nil
+        model.selectedProfileID = other.id
+        XCTAssertTrue(model.canPerform(.connect))
+        model.perform(.connect)
+        XCTAssertEqual(model.sessions.map(\.profile.id), [profile.id, other.id])
+        try await eventually { model.sessions.allSatisfy { $0.state == .connected } }
+        model.selectedProfileID = profile.id
+        XCTAssertTrue(model.canPerform(.connect))
+        model.perform(.connect)
+        XCTAssertEqual(model.workspaces.count, 3)
+        model.lifecycle.disconnectAll()
+        try await eventually { !model.workspace.hasRunningSessions }
+    }
+
+    @MainActor
+    func testRetryFromOldPaneIsBlockedWhileSameIDConnects() async throws {
+        let fixture = try loopbackFixture(), root = try temporaryDirectory()
+        let profile = fixture.profile("重复重试")
+        var launches = 0
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                                settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
+                                sessionFactory: { profile, environment in
+            TerminalSession(profile: profile, environment: environment) { profile, control in
+                launches += 1
+                if launches == 1 { throw ProfileError("模拟首次未连接") }
+                return try fixture.arguments(profile: profile, controlPath: control)
+            }
+        })
+        defer { model.lifecycle.disconnectAll() }
+        let failed = try XCTUnwrap(model.connect(profile))
+        XCTAssertEqual(failed.state, .failed)
+        var edited = profile
+        edited.name = "已修改名称"
+        let pending = try XCTUnwrap(model.connect(edited))
+        XCTAssertNil(model.connect(profile))
+        TerminalFailureButtons(model: model, session: failed).authenticateManually()
+        model.reconnect(failed)
+        XCTAssertEqual(launches, 2)
+        XCTAssertTrue(model.selectedSession === pending)
+        try await eventually { pending.state == .connected }
+        model.reconnect(failed)
+        try await eventually { failed.state == .connected }
+        model.lifecycle.disconnectAll()
+        try await eventually { !model.workspace.hasRunningSessions }
+    }
+
+    @MainActor
     func testCloseProfileConfirmsOnceCancelsTransferAndKeepsOtherLiveConnection() async throws {
         let fixture = try loopbackFixture(), root = try temporaryDirectory()
         let settings = TransferSettingsController(store: .init(fileURL: root.appendingPathComponent("transfers.json")))
@@ -56,11 +125,12 @@ final class TerminalIntegrationTests: XCTestCase {
                              transferSettings: settings, sessionFactory: { self.makeSession(fixture, profile: $0, environment: $1) })
         let profile = fixture.profile("同名连接")
         let other = ConnectionProfile(name: profile.name, host: profile.host, port: profile.port, username: profile.username, identityFile: profile.identityFile)
-        model.save(profile); model.save(other)
-        let first = model.connect(profile)
+        await model.save(profile); await model.save(other)
+        let first = try XCTUnwrap(model.connect(profile))
         let second = try XCTUnwrap(model.split(.columns))
-        let third = model.connect(profile)
-        let survivor = model.connect(other)
+        try await eventually { first.state == .connected && second.state == .connected }
+        let third = try XCTUnwrap(model.connect(profile))
+        let survivor = try XCTUnwrap(model.connect(other))
         defer { model.lifecycle.disconnectAll() }
         try await eventually { model.sessions.allSatisfy { $0.state == .connected } && first.files.locationValidated && !first.files.isLoading }
         let before = model.sessions.map(\.id), workspaces = model.workspaces.map(\.id)
@@ -100,11 +170,16 @@ final class TerminalIntegrationTests: XCTestCase {
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
                              sessionFactory: { self.makeSession(fixture, profile: $0, environment: $1) })
         let profile = ConnectionProfile(name: "待重连", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key, autoReconnect: true)
-        let session = model.connect(profile)
+        await model.save(profile)
+        let session = try XCTUnwrap(model.connect(profile))
         defer { model.lifecycle.disconnectAll() }
         try await eventually { session.state == .connected }
         session.terminal.send(txt: "exit 255\r")
         try await eventually { session.state == .reconnecting }
+        XCTAssertFalse(model.canPerform(.connect))
+        model.perform(.connect)
+        _ = model.connect(try XCTUnwrap(model.workspaceAddProfile))
+        XCTAssertEqual(model.workspaces.count, 1)
         let endedProcess = session.runtime.process
         var confirmations = 0
         model.closeConnections(profile) { _, _, _ in confirmations += 1; return true }
@@ -124,7 +199,7 @@ final class TerminalIntegrationTests: XCTestCase {
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
                              sessionFactory: { self.makeSession(fixture, profile: $0, environment: $1) })
         let profile = fixture.profile("隔离终端")
-        let first = model.connect(profile)
+        let first = try XCTUnwrap(model.connect(profile))
         let second = try XCTUnwrap(model.split(.columns)), workspaceID = try XCTUnwrap(model.selectedWorkspace?.id)
         defer { model.lifecycle.disconnectAll() }
         try await eventually { first.state == .connected && second.state == .connected && first.files.locationValidated && second.files.locationValidated }
@@ -138,7 +213,7 @@ final class TerminalIntegrationTests: XCTestCase {
         XCTAssertTrue(model.selectedSession?.files === first.files)
         model.workspace.focus(second.id)
         XCTAssertTrue(model.selectedSession?.files === second.files)
-        let third = model.connect(profile)
+        let third = try XCTUnwrap(model.connect(profile))
         try await eventually { third.state == .connected }
         model.workspace.selectWorkspace(workspaceID)
         _ = model.split(.rows)
@@ -257,18 +332,52 @@ final class TerminalIntegrationTests: XCTestCase {
 
     @MainActor
     func testLogIncludesFinalLargeOutputBeforeImmediateRemoteExit() async throws {
+        try await checkFinalOutput(slowReader: false)
+    }
+
+    @MainActor
+    func testSlowPTYReaderReceivesFinalOutputWithSFTPStillOpen() async throws {
+        try await checkFinalOutput(slowReader: true)
+    }
+
+    @MainActor
+    private func checkFinalOutput(slowReader: Bool) async throws {
         let fixture = try loopbackFixture(), root = try temporaryDirectory(), session = makeSession(fixture)
         session.start()
         defer { session.disconnect() }
         try await eventually { session.state == .connected && session.files.locationValidated }
         let file = root.appendingPathComponent("tail.log")
         try session.adapter.startLogging(to: file)
-        session.terminal.send(txt: "printf 'TAIL_%s\\n' START; /usr/bin/awk 'BEGIN { for (i=0;i<1048576;i++) printf \"x\" }'; printf '\\nTAIL_%s\\n' END; exit\r")
+        let start = "printf 'TAIL_%s\\n' START"
+        let endMarker = "printf '\\nTAIL_%s\\n' END"
+        var sftp: SFTPClient?
+        defer { sftp?.cancel() }
+        if slowReader {
+            // 文件面板列完目录就会释放通道，另保留一个已握手的子通道直到主会话结束。
+            let client = try SFTPClient(profile: session.profile, controlPath: XCTUnwrap(session.controlPath))
+            sftp = client
+            _ = try await client.list(path: fixture.directory)
+            // 整段暂停会反压到远端，导致 Shell 自己无法写完。只在前半段已交付后积压尾段。
+            let marker = URL(fileURLWithPath: fixture.directory).appendingPathComponent("tail-written-\(UUID())")
+            let half = "/usr/bin/awk 'BEGIN { for (i=0;i<524288;i++) printf \"x\" }'"
+            session.terminal.send(txt: "stty -echo; \(start); \(half); read -r -t 10 || exit 1; \(half); \(endMarker); : > \(marker.lastPathComponent); exit\r")
+            try await eventually {
+                ((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) >= 524_288
+            }
+            session.adapter.outputQueue.suspend()
+            defer { session.adapter.outputQueue.resume() }
+            session.terminal.send(txt: "\r")
+            try await eventually { FileManager.default.fileExists(atPath: marker.path) }
+        } else {
+            session.terminal.send(txt: "\(start); /usr/bin/awk 'BEGIN { for (i=0;i<1048576;i++) printf \"x\" }'; \(endMarker); exit\r")
+        }
         try await eventually { !session.isRunning }
+        XCTAssertEqual(session.state, .disconnected, session.statusText)
         // 会话结束时必须已经交付最后的字节，此后反复扫描整段回滚也不会出现新输出。
         let screen = output(session)
         XCTAssertTrue(screen.contains("TAIL_END"), "终端缺少尾部标记，退出状态 \(session.statusText)")
         XCTAssertNil(session.adapter.logURL)
+        XCTAssertNil(session.adapter.logError)
         let log = try String(contentsOf: file, encoding: .utf8)
         let begin = try XCTUnwrap(log.range(of: "TAIL_START\r\n"))
         let end = try XCTUnwrap(log.range(of: "TAIL_END\r\n"), "日志字节 \(log.utf8.count)，终端字节 \(screen.utf8.count)")

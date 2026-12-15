@@ -9,11 +9,11 @@ final class TransferPathReservations {
     static let shared = TransferPathReservations()
     let changes = PassthroughSubject<Void, Never>()
 
-    struct Scope {
-        private enum Location { case local, remote }
-        private let location: Location
-        private let writes: Bool
-        private let components: [String]
+    struct Scope: Sendable {
+        fileprivate enum Location: Sendable { case local, remote }
+        fileprivate let location: Location
+        fileprivate let writes: Bool
+        fileprivate let components: [String]
         private let originalLocalPath: String?
         private let canonicalLocalPath: String?
 
@@ -34,11 +34,6 @@ final class TransferPathReservations {
                try !Self.canonicalLocal(originalLocalPath).utf8.elementsEqual(canonicalLocalPath.utf8) {
                 throw ProfileError("本地路径在排队期间已变化，请重新添加传输：\(originalLocalPath)")
             }
-        }
-
-        fileprivate func conflicts(with other: Scope) -> Bool {
-            guard location == other.location, writes || other.writes else { return false }
-            return components.starts(with: other.components) || other.components.starts(with: components)
         }
 
         private static func canonicalLocal(_ path: String) throws -> String {
@@ -96,19 +91,70 @@ final class TransferPathReservations {
         }
     }
 
-    private enum Reservation { case paths([Scope]), exclusive }
+    // 在后台按完整路径和祖先路径建立集合。只比较一侧完整路径与另一侧祖先，避免把同父目录的兄弟项当成冲突。
+    struct ScopeSet: Sendable {
+        private struct Path: Hashable, Sendable {
+            let location: Scope.Location
+            let components: ArraySlice<String>
+        }
+
+        private struct Paths: Sendable {
+            var exact = Set<Path>()
+            var ancestors = Set<Path>()
+
+            mutating func insert(_ scope: Scope) {
+                exact.insert(Path(location: scope.location, components: scope.components[...]))
+                for end in 0...scope.components.count {
+                    ancestors.insert(Path(location: scope.location, components: scope.components[..<end]))
+                }
+            }
+
+            func overlaps(_ other: Paths) -> Bool {
+                !exact.isDisjoint(with: other.ancestors) || !ancestors.isDisjoint(with: other.exact)
+            }
+        }
+
+        private var reads = Paths()
+        private var writes = Paths()
+        var isEmpty: Bool { reads.exact.isEmpty && writes.exact.isEmpty }
+
+        init(_ scopes: [Scope]) {
+            for scope in scopes {
+                if scope.writes { writes.insert(scope) }
+                else { reads.insert(scope) }
+            }
+        }
+
+        fileprivate func conflicts(with other: ScopeSet) -> Bool {
+            writes.overlaps(other.writes) || writes.overlaps(other.reads) || reads.overlaps(other.writes)
+        }
+    }
+
+    private enum Reservation { case paths(ScopeSet), exclusive }
     private var reservations: [UUID: Reservation] = [:]
     private var changeScheduled = false
-    var isIdle: Bool { reservations.isEmpty }
+    private var preparing: Set<UUID> = []
+    var isIdle: Bool { reservations.isEmpty && preparing.isEmpty }
 
-    func acquire(id: UUID, scopes: [Scope]) -> Bool {
+    // 路径尚未解析时也不能让文件管理或退出越过刚提交的任务。
+    func beginPreparing(_ id: UUID) {
+        preparing.insert(id)
+        notifyChange()
+    }
+
+    func endPreparing(_ id: UUID) {
+        preparing.remove(id)
+        notifyChange()
+    }
+
+    func acquire(id: UUID, scopes: ScopeSet) -> Bool {
         guard reservations[id] == nil else { return false }
         guard !scopes.isEmpty else { return acquireExclusive(id: id) }
         for reservation in reservations.values {
             switch reservation {
             case .exclusive: return false
             case .paths(let occupied):
-                if scopes.contains(where: { scope in occupied.contains { scope.conflicts(with: $0) } }) { return false }
+                if scopes.conflicts(with: occupied) { return false }
             }
         }
         reservations[id] = .paths(scopes)

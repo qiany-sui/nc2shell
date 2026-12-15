@@ -5,7 +5,7 @@ import Nc2ShellCore
 
 final class SessionTests: XCTestCase {
     @MainActor
-    func testSessionsUseIsolatedBookmarks() throws {
+    func testSessionsUseIsolatedBookmarks() async throws {
         let profile = ConnectionProfile(name: "隔离收藏", host: "example.test")
         let first = TerminalSession(profile: profile, environment: makeTestEnvironment())
         let second = TerminalSession(profile: profile, environment: makeTestEnvironment())
@@ -17,10 +17,10 @@ final class SessionTests: XCTestCase {
               first.directoryBookmarks.readError == nil, second.directoryBookmarks.readError == nil else { return }
         XCTAssertTrue(first.directoryBookmarks.bookmarks.isEmpty)
         XCTAssertTrue(second.directoryBookmarks.bookmarks.isEmpty)
-        try first.directoryBookmarks.toggle("/isolated-first", profile: profile)
+        try await first.directoryBookmarks.toggle("/isolated-first", profile: profile)
         XCTAssertEqual(first.directoryBookmarks.paths(for: profile), ["/isolated-first"])
         XCTAssertEqual(second.directoryBookmarks.paths(for: profile), [])
-        try second.directoryBookmarks.toggle("/isolated-second", profile: profile)
+        try await second.directoryBookmarks.toggle("/isolated-second", profile: profile)
         XCTAssertEqual(first.directoryBookmarks.paths(for: profile), ["/isolated-first"])
         XCTAssertEqual(second.directoryBookmarks.paths(for: profile), ["/isolated-second"])
         let next = TerminalSession(profile: profile, environment: makeTestEnvironment())
@@ -29,22 +29,22 @@ final class SessionTests: XCTestCase {
     }
 
     @MainActor
-    func testWorkspaceActionsUseActiveSavedProfileDespiteSidebarSelection() throws {
+    func testWorkspaceActionsUseActiveSavedProfileDespiteSidebarSelection() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
         var current = ConnectionProfile(name: "current", host: "current.test", identityFile: "/nonexistent/nc2shell-ui-key")
         let other = ConnectionProfile(name: "other", host: "other.test", identityFile: "/nonexistent/nc2shell-ui-key")
-        model.save(current); model.save(other)
+        await model.save(current); await model.save(other)
         _ = model.connect(current)
         model.selectedProfileID = other.id
         XCTAssertEqual(model.workspaceProfile?.id, current.id)
         current.name = "updated"
-        model.save(current)
+        await model.save(current)
         model.selectedProfileID = other.id
         XCTAssertEqual(model.workspaceProfile?.name, "updated", "编辑应使用最新保存配置而非会话旧快照")
-        model.deleteConfirmed(current)
+        await model.deleteConfirmed(current)
         XCTAssertNil(model.workspaceProfile, "已删除的当前连接不能回退到另一台服务器或被编辑入口重新保存")
         model.closeWorkspace(try XCTUnwrap(model.selectedWorkspace))
         model.selectedProfileID = other.id

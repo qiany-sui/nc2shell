@@ -5,9 +5,12 @@ import Nc2ShellCore
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published private var connections: ConnectionService
+    private let connections: ConnectionService
+    @Published private(set) var isSavingConfiguration = false
+    private var connectingAfterSave: UUID?
     var profiles: [ConnectionProfile] { connections.profiles }
     var storageError: String? { connections.storageError }
+    var pendingCredentials: [ConnectionAccount] { connections.pending }
     let workspace: WorkspaceModel
     let lifecycle: AppLifecycle
     var sessions: [TerminalSession] { workspace.sessions }
@@ -42,7 +45,7 @@ final class AppModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var connectionQuery = ""
     private var observers: Set<AnyCancellable> = []
-    private let settingsStore: TerminalSettingsStore
+    private let settingsFile: ConfigurationFile<TerminalPreferences>
     private var settingsRevision: ConfigurationRevision?
     private let environment: SessionEnvironment
     var recovery: TransferRecoveryManager { environment.recovery }
@@ -50,19 +53,25 @@ final class AppModel: ObservableObject {
     typealias SessionFactory = @MainActor (ConnectionProfile, SessionEnvironment) -> TerminalSession
     private let sessionFactory: SessionFactory
 
-    init(store: ConnectionStore, settingsStore: TerminalSettingsStore, environment: SessionEnvironment,
+    init(connectionSnapshot: ConnectionSnapshot, settings: LoadedConfiguration<TerminalPreferences>, environment: SessionEnvironment,
          workspaceDefaults: UserDefaults? = nil,
          sessionFactory: @escaping SessionFactory = { TerminalSession(profile: $0, environment: $1) }) {
-        connections = ConnectionService(store: store, credentials: environment.credentials)
-        self.settingsStore = settingsStore
+        connections = ConnectionService(snapshot: connectionSnapshot, credentials: environment.credentials)
+        settingsFile = settings.file
         self.environment = environment
         let workspace = WorkspaceModel(defaults: workspaceDefaults)
         self.workspace = workspace
         lifecycle = AppLifecycle(workspace: workspace, recovery: environment.recovery, reservations: .shared)
         self.sessionFactory = sessionFactory
-        do { (preferences, settingsRevision) = try settingsStore.configuration.read() }
-        catch { settingsError = "读取终端设置失败，暂用默认值且不会覆盖原文件：\(error.localizedDescription)\n\(settingsStore.fileURL.path)" }
-        workspace.objectWillChange.merge(with: recovery.objectWillChange)
+        preferences = settings.value
+        settingsRevision = settings.revision
+        if let error = settings.error {
+            settingsError = "读取终端设置失败，暂用默认值且不会覆盖原文件：\(error)\n\(settings.file.url.path)"
+        }
+        $isSavingConfiguration.combineLatest(environment.directoryBookmarks.$isSaving)
+            .sink { [weak lifecycle] writing, bookmarking in lifecycle?.configurationActive = writing || bookmarking }
+            .store(in: &observers)
+        workspace.objectWillChange.merge(with: recovery.objectWillChange, connections.objectWillChange)
             .sink { [weak self] in self?.objectWillChange.send() }.store(in: &observers)
     }
 
@@ -83,12 +92,12 @@ final class AppModel: ObservableObject {
     }
 
     func newConnection() {
-        guard !settingsPresented else { return }
+        guard !settingsPresented, editor == nil, !isSavingConfiguration, storageError == nil else { return }
         editor = ConnectionProfile(name: "", host: "")
     }
 
     func showSettings() {
-        guard editor == nil else { return }
+        guard editor == nil, !isSavingConfiguration else { return }
         settingsPresented = true
     }
 
@@ -96,23 +105,68 @@ final class AppModel: ObservableObject {
         environment.credentials.hasTemporaryPassword(for: profile)
     }
 
-    func save(_ profile: ConnectionProfile, password: String? = nil, clearTemporaryPassword: Bool = false) {
+    func save(_ profile: ConnectionProfile, password: String? = nil, clearTemporaryPassword: Bool = false) async {
         do {
-            try saveConnection(profile, password: password, clearTemporaryPassword: clearTemporaryPassword, connectAfterSaving: false)
+            try await saveConnection(profile, password: password, clearTemporaryPassword: clearTemporaryPassword, connectAfterSaving: false)
         } catch { errorMessage = error.localizedDescription }
     }
 
     func saveConnection(_ profile: ConnectionProfile, password: String?, clearTemporaryPassword: Bool,
-                        connectAfterSaving: Bool) throws {
-        let profile = try connections.save(profile, password: password, clearTemporary: clearTemporaryPassword)
+                        connectAfterSaving: Bool) async throws {
+        guard !connectAfterSaving || canConnect(profile) else {
+            throw ProfileError("此连接正在连接或重连，仍可单独保存。")
+        }
+        try beginConfigurationChange()
+        connectingAfterSave = connectAfterSaving ? profile.id : nil
+        defer {
+            connectingAfterSave = nil
+            isSavingConfiguration = false
+        }
+        let profile = try await connections.save(profile, password: password, clearTemporary: clearTemporaryPassword)
         // 配置从 A 改到 B 后又改回 A 时，重新关联仍打开的原账户窗格。
         let authentication = environment.credentials.authentication(for: profile)
         for session in sessions where session.profile.account == profile.account {
             session.runtime.authentication = authentication
         }
         selectedProfileID = profile.id
-        editor = nil
-        if connectAfterSaving { connect(profile) }
+        if editor?.id == profile.id { editor = nil }
+        connectingAfterSave = nil
+        if connectAfterSaving, !lifecycle.isTerminating { connect(profile) }
+    }
+
+    private func beginConfigurationChange() throws {
+        guard !isSavingConfiguration, !lifecycle.isTerminating else { throw ProfileError("正在保存配置或退出，请稍候。") }
+        isSavingConfiguration = true
+    }
+
+    func reloadConnections() async {
+        guard editor == nil, !isSavingConfiguration, !lifecycle.isTerminating else { return }
+        isSavingConfiguration = true
+        defer { isSavingConfiguration = false }
+        await connections.reload()
+        if selectedProfile == nil { selectedProfileID = nil }
+    }
+
+    func confirmClearing(_ account: ConnectionAccount) {
+        let profile = account.credentialProfile
+        let alert = NSAlert()
+        alert.messageText = "清除此账户的密码？"
+        alert.informativeText = "\(profile.destination):\(profile.port)\n连接 ID：\(account.profileID)\n将移除这台 Mac 上此账户的钥匙串密码，之后需要时请手动输入。不会删除连接或私钥。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "取消")
+        let clear = alert.addButton(withTitle: "清除密码")
+        clear.hasDestructiveAction = true
+        clear.keyEquivalent = ""
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        Task { await clearInterruptedCredential(account) }
+    }
+
+    func clearInterruptedCredential(_ account: ConnectionAccount) async {
+        do {
+            try beginConfigurationChange()
+            defer { isSavingConfiguration = false }
+            try await connections.clearInterrupted(account)
+        } catch { errorMessage = error.localizedDescription }
     }
 
     func delete(_ profile: ConnectionProfile) {
@@ -125,23 +179,40 @@ final class AppModel: ObservableObject {
         delete.hasDestructiveAction = true
         delete.keyEquivalent = ""
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        deleteConfirmed(profile)
+        Task { await deleteConfirmed(profile) }
     }
 
-    func deleteConfirmed(_ profile: ConnectionProfile) {
+    func deleteConfirmed(_ profile: ConnectionProfile) async {
         do {
-            try connections.delete(profile)
+            try beginConfigurationChange()
+            defer { isSavingConfiguration = false }
+            try await connections.delete(profile)
             if selectedProfileID == profile.id { selectedProfileID = nil }
         } catch { errorMessage = error.localizedDescription }
     }
 
+    func pendingConnection(for id: UUID) -> TerminalSession? {
+        sessions.last { $0.profile.id == id && ($0.state == .connecting || $0.state == .reconnecting) }
+    }
+
+    func canConnect(_ profile: ConnectionProfile) -> Bool {
+        !lifecycle.isTerminating && connectingAfterSave != profile.id && pendingConnection(for: profile.id) == nil
+    }
+
     @discardableResult
-    func connect(_ profile: ConnectionProfile) -> TerminalSession {
+    func connect(_ profile: ConnectionProfile) -> TerminalSession? {
+        // 菜单打开后或连点期间状态可能变化，创建窗格之前再按配置 ID 检查。
+        guard canConnect(profile) else { return nil }
         let session = makeSession(profile)
         workspace.open(session)
         selectedProfileID = profile.id
         session.start()
         return session
+    }
+
+    func reconnect(_ session: TerminalSession, useRememberedPassword: Bool = true) {
+        guard workspace.session(session.id) === session, !session.isRunning, canConnect(session.profile) else { return }
+        session.start(useRememberedPassword: useRememberedPassword)
     }
 
     private func makeSession(_ profile: ConnectionProfile) -> TerminalSession {
@@ -161,30 +232,42 @@ final class AppModel: ObservableObject {
         workspace.split(axis, makeSession: makeSession)
     }
 
-    func saveSettings(terminal: TerminalPreferences, transfer: TransferPreferences) throws {
+    func saveSettings(terminal: TerminalPreferences, transfer: TransferPreferences) async throws {
+        try beginConfigurationChange()
+        defer { isSavingConfiguration = false }
         let terminal = try terminal.validated()
         let transfer = try transfer.validated()
         guard let settingsRevision, let transferRevision = transferSettings.revision else {
             throw ProfileError(settingsError ?? transferSettings.error ?? "请先检查设置文件。")
         }
-        try transferRevision.requireUnchanged()
-        let saved = try settingsStore.configuration.save(terminal, replacing: settingsRevision)
-        do { try transferSettings.persist(transfer) }
-        catch {
-            let saveError = error
-            // 仅回退自己的写入，保留其他实例在此期间提交的更新。
-            do { try settingsRevision.restore(replacing: saved) }
-            catch {
-                settingsError = "传输设置保存失败，终端设置也未能恢复。请检查设置文件后重启应用：\(settingsStore.fileURL.path)\n\(error.localizedDescription)"
-                throw ProfileError("\(saveError.localizedDescription)\n\(settingsError!)")
+        let revisions: (ConfigurationRevision, ConfigurationRevision)
+        do {
+            revisions = try await ConfigurationIO.perform { [settingsFile, transferFile = transferSettings.file] in
+                try transferRevision.requireUnchanged()
+                let saved = try settingsFile.save(terminal, replacing: settingsRevision)
+                do { return (saved, try transferFile.save(transfer, replacing: transferRevision)) }
+                catch {
+                    let saveError = error
+                    // 仅回退自己的写入，保留其他实例在此期间提交的更新。
+                    do { try settingsRevision.restore(replacing: saved) }
+                    catch {
+                        throw SettingsRollbackFailure(message: "\(saveError.localizedDescription)\n终端设置未能恢复，请检查设置文件后重启应用：\(settingsFile.url.path)\n\(error.localizedDescription)")
+                    }
+                    throw saveError
+                }
             }
-            throw saveError
+        } catch let failure as SettingsRollbackFailure {
+            settingsError = failure.message
+            self.settingsRevision = nil
+            throw ProfileError(failure.message)
         }
-        self.settingsRevision = saved
+        self.settingsRevision = revisions.0
         preferences = terminal
         sessions.forEach { $0.adapter.applyPreferences(terminal) }
-        transferSettings.applyPreferences(transfer)
+        transferSettings.applyPreferences(transfer, revision: revisions.1)
     }
+
+    private struct SettingsRollbackFailure: Error { let message: String }
 
     func perform(_ action: TerminalAction) {
         switch action {
@@ -207,8 +290,8 @@ final class AppModel: ObservableObject {
     func canPerform(_ action: TerminalAction) -> Bool {
         guard !settingsPresented else { return false }
         switch action {
-        case .newConnection: return storageError == nil
-        case .connect: return selectedProfile != nil
+        case .newConnection: return storageError == nil && editor == nil && !isSavingConfiguration
+        case .connect: return selectedProfile.map(canConnect) ?? false
         case .nextPane: return selectedWorkspace?.secondarySessionID != nil
         case .toggleLog: return selectedSession?.state == .connected
         default: return selectedSession != nil

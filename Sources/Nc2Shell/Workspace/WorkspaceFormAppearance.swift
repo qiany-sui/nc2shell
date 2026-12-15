@@ -151,13 +151,14 @@ struct WorkspaceSettingsView: View {
                     Spacer()
                     Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                         .buttonStyle(WorkspaceFormButtonStyle())
-                    Button("保存", action: save).keyboardShortcut(.defaultAction)
+                    Button(model.isSavingConfiguration ? "保存中…" : "保存", action: save).keyboardShortcut(.defaultAction)
                         .buttonStyle(WorkspaceFormButtonStyle(primary: true))
-                        .disabled(model.settingsError != nil)
+                        .disabled(model.settingsError != nil || transferSettings.error != nil)
                 }
             }.padding(.horizontal, 20).padding(.vertical, 10)
                 .overlay(alignment: .top) { WorkspaceAppearance.line.frame(height: 1) }
         }.frame(width: 640).frame(minHeight: 540, idealHeight: 640, maxHeight: 720)
+            .disabled(model.isSavingConfiguration).interactiveDismissDisabled(model.isSavingConfiguration)
             .background(WorkspaceAppearance.panel).foregroundStyle(WorkspaceAppearance.text)
             .tint(WorkspaceAppearance.accent).environment(\.colorScheme, .dark)
     }
@@ -172,10 +173,16 @@ struct WorkspaceSettingsView: View {
         }
         do {
             let transfer = try draft.transfer.validated()
-            try model.saveSettings(terminal: draft.terminal, transfer: transfer)
-            dismiss()
+            let terminal = draft.terminal
+            Task {
+                guard !model.isSavingConfiguration else { return }
+                do {
+                    try await model.saveSettings(terminal: terminal, transfer: transfer)
+                    dismiss()
+                } catch { self.error = "保存设置失败：\(error.localizedDescription)" }
+            }
         } catch {
-            if (try? draft.transfer.validated()) == nil { page = .transfers }
+            page = .transfers
             self.error = "保存设置失败：\(error.localizedDescription)"
         }
     }

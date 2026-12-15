@@ -18,6 +18,7 @@ struct TransferRecoveryTicket {
 @MainActor
 final class TransferRecoveryManager: ObservableObject {
     @Published private(set) var records: [RecoverableTransfer] = []
+    @Published private(set) var issues: [UUID: TransferRecoveryStore.RecordIssue] = [:]
     @Published private(set) var error: String?
     let store: TransferRecoveryStore
     private let io = DispatchQueue(label: "nc2shell.transfer-recovery", qos: .utility)
@@ -37,7 +38,7 @@ final class TransferRecoveryManager: ObservableObject {
     var pendingRecords: [RecoverableTransfer] { records.filter { leases[$0.id] == nil } }
 
     func canRecover(_ id: UUID) -> Bool {
-        leases[id] == nil && records.contains { $0.id == id && $0.cleanupStartedAt == nil }
+        error == nil && leases[id] == nil && records.contains { $0.id == id && $0.cleanupStartedAt == nil }
     }
 
     private func perform<T: Sendable>(_ work: @escaping @Sendable (TransferRecoveryStore) throws -> T) async throws -> T {
@@ -56,21 +57,28 @@ final class TransferRecoveryManager: ObservableObject {
         let previous = lastUpdate
         let task = Task {
             await previous?.value
-            let current = records
+            let current = records, knownIssues = issues
             // 首次载入失败时，空数组不能代表磁盘上没有任务。只有完整重读成功才能继续变更。
-            let retryLoad = mode != .refresh && self.error != nil
+            let reload = mode == .refresh || self.error != nil
             do {
                 let previous = verified
-                let (next, checked) = try await perform { store in
-                    let known = try retryLoad ? store.load() : current
-                    let checked = try mode == .register ? store.verify(known, reusing: previous) : nil
-                    return (try change(store, known), checked)
+                let (next, problems, checked) = try await perform { store in
+                    var (known, problems) = try reload ? store.loadCatalog() : (current, knownIssues)
+                    let checked = try mode == .register ? store.verify(known, reusing: previous, issues: &problems) : nil
+                    if !problems.isEmpty { known.removeAll { problems[$0.id] != nil } }
+                    return (try change(store, known), problems, checked)
                 }
                 if let checked { verified = checked }
-                else if next != current || mode == .refresh { verified.removeAll() }
+                else if next != current || reload { verified.removeAll() }
                 if next != current { records = next }
-                if mode == .refresh || retryLoad { self.error = nil }
+                if problems != knownIssues { issues = problems }
+                if reload { self.error = nil }
             } catch {
+                if let issue = error as? TransferRecoveryStore.RecordIssue {
+                    verified[issue.id] = nil
+                    records.removeAll { $0.id == issue.id }
+                    issues[issue.id] = issue
+                }
                 onFailure(error)
                 throw error
             }
@@ -80,12 +88,13 @@ final class TransferRecoveryManager: ObservableObject {
     }
 
     func refresh() {
-        _ = update({ store, _ in try store.load() }, mode: .refresh, onFailure: { self.error = "读取恢复记录失败：\($0.localizedDescription)" })
+        _ = update({ _, records in records }, mode: .refresh, onFailure: { self.error = "读取恢复记录失败：\($0.localizedDescription)" })
     }
 
     func waitForUpdates() async { await lastUpdate?.value }
 
     func register(_ record: RecoverableTransfer) throws -> TransferRecoveryTicket {
+        if let issue = issues[record.id] { throw issue }
         guard leases[record.id] == nil else { throw ProfileError("此任务已在传输或排队中。") }
         let token = claim(record.id)
         let preparation = update({ store, records in
@@ -94,7 +103,7 @@ final class TransferRecoveryManager: ObservableObject {
                 $0.createdAt == $1.createdAt ? $0.id.uuidString < $1.id.uuidString : $0.createdAt < $1.createdAt
             }
         }, mode: .register, onFailure: { failure in
-            self.error = "登记恢复任务失败：\(failure.localizedDescription)"
+            if !(failure is TransferRecoveryStore.RecordIssue) { self.error = "登记恢复任务失败：\(failure.localizedDescription)" }
             self.release(record.id, token: token)
         })
         return TransferRecoveryTicket(record: record, token: token, manager: self, preparation: preparation)
@@ -121,12 +130,18 @@ final class TransferRecoveryManager: ObservableObject {
                     onReusedBytes: @escaping @Sendable (UInt64) -> Void = { _ in }) async throws -> TransferCheckpoint {
         try await ticket.ready()
         let record = ticket.record
-        return try await perform { store in
-            // 等待槽位、统计大小及用户暂停都可能跨越另一次外部修改。
-            guard try store.load(id: record.id) == record else { throw ProfileError("任务在排队期间已变化，请刷新恢复记录。") }
-            let checkpoint = try store.checkpoint(for: record, onReusedBytes: onReusedBytes)
-            if let localPaths { try checkpoint.bindRoots(for: record, localPaths: localPaths) }
-            return checkpoint
+        do {
+            return try await perform { store in
+                // 等待槽位、统计大小及用户暂停都可能跨越另一次外部修改。
+                guard try store.load(id: record.id) == record else { throw ProfileError("任务在排队期间已变化，请刷新恢复记录。") }
+                let checkpoint = try store.checkpoint(for: record, onReusedBytes: onReusedBytes)
+                if let localPaths { try checkpoint.bindRoots(for: record, localPaths: localPaths) }
+                return checkpoint
+            }
+        } catch let issue as TransferRecoveryStore.RecordIssue {
+            // 检查点读取不在变更队列内，按提交顺序重新读取，避免晚到错误覆盖后续修复。
+            refresh()
+            throw issue
         }
     }
 
@@ -184,7 +199,11 @@ final class TransferRecoveryManager: ObservableObject {
         guard owns(ticket) else { return }
         if completed {
             do { try await remove(ticket.record) }
-            catch { self.error = "文件已传输，但恢复记录未能清理：\(error.localizedDescription)" }
+            catch {
+                if !(error is TransferRecoveryStore.RecordIssue) {
+                    self.error = "文件已传输，但恢复记录未能清理：\(error.localizedDescription)"
+                }
+            }
         }
         release(ticket.record.id, token: ticket.token)
     }
@@ -205,10 +224,11 @@ final class TransferRecoveryManager: ObservableObject {
     }
 
     func orphanedMetadata() async throws -> [RecoveryMetadataCandidate] {
-        try await perform { try $0.orphanedMetadata() }
+        try await perform { try $0.orphanedMetadata() }.filter { issues[$0.id] == nil }
     }
 
     func removeOrphanedMetadata(_ candidates: [RecoveryMetadataCandidate]) async throws {
+        guard candidates.allSatisfy({ issues[$0.id] == nil }) else { throw ProfileError("恢复记录异常，请先刷新检查。") }
         guard candidates.allSatisfy({ leases[$0.id] == nil }) else { throw ProfileError("恢复资料正在使用，请重新检查。") }
         let claims = candidates.map { ($0.id, claim($0.id)) }
         defer { for (id, token) in claims { release(id, token: token) } }

@@ -138,19 +138,36 @@ public struct TransferRecoveryStore: Sendable {
         return TransferRecoveryStore(directoryURL: root.appendingPathComponent("Nc2Shell/transfer-recovery"))
     }
 
+    package struct RecordIssue: LocalizedError, Identifiable, Equatable, Sendable {
+        package let id: UUID
+        package let path: String
+        package let reason: String
+        package var errorDescription: String? { "无法读取续传任务记录 \(path)：\(reason)" }
+    }
+
     public func load() throws -> [RecoverableTransfer] {
-        guard try exists(directoryURL, as: .typeDirectory) else { return [] }
+        let catalog = try loadCatalog()
+        if let issue = catalog.issues.values.first { throw issue }
+        return catalog.records
+    }
+
+    package func loadCatalog() throws -> (records: [RecoverableTransfer], issues: [UUID: RecordIssue]) {
+        guard try exists(directoryURL, as: .typeDirectory) else { return ([], [:]) }
         var tasks: [RecoverableTransfer] = []
+        var issues: [UUID: RecordIssue] = [:]
         for folder in try FileManager.default.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil) {
             guard let id = UUID(uuidString: folder.lastPathComponent) else { continue }
             guard folder.lastPathComponent == id.uuidString else {
                 throw ProfileError("续传任务目录标识无效：\(folder.path)")
             }
-            if let task = try readTask(id) { tasks.append(task) }
+            do {
+                if let task = try readTask(id) { tasks.append(task) }
+            } catch let issue as RecordIssue { issues[id] = issue }
         }
-        return tasks.sorted {
+        tasks.sort {
             $0.createdAt == $1.createdAt ? $0.id.uuidString < $1.id.uuidString : $0.createdAt < $1.createdAt
         }
+        return (tasks, issues)
     }
 
     // 首次加载和手动刷新才枚举目录。领取、结束和清理均按 UUID 读取，并复用相同的类型与内容检查。
@@ -165,14 +182,24 @@ public struct TransferRecoveryStore: Sendable {
     }
 
     // 只检查已发布任务，不枚举历史目录。即使同一文件大小和修改时间均未变化，也按实际字节判断是否能复用解码结果。
-    package func verify(_ tasks: [RecoverableTransfer], reusing previous: [UUID: Descriptor]) throws -> [UUID: Descriptor] {
+    package func verify(_ tasks: [RecoverableTransfer], reusing previous: [UUID: Descriptor],
+                        issues: inout [UUID: RecordIssue]) throws -> [UUID: Descriptor] {
         _ = try exists(directoryURL, as: .typeDirectory)
+        // 已隔离的描述仍要确认可安全读取，修复、移动后由刷新重新发布。
+        for id in issues.keys {
+            do { _ = try readTask(id) }
+            catch let issue as RecordIssue { issues[id] = issue }
+        }
         var checked: [UUID: Descriptor] = [:]
         for task in tasks {
-            guard let descriptor = try readDescriptor(task.id, previous: previous[task.id]), descriptor.task == task else {
-                throw ProfileError("恢复记录已变化，请刷新后重试。")
+            do {
+                guard let descriptor = try readDescriptor(task.id, previous: previous[task.id]), descriptor.task == task else {
+                    throw ProfileError("恢复记录已变化，请刷新后重试。")
+                }
+                checked[task.id] = descriptor
+            } catch let issue as RecordIssue {
+                issues[task.id] = issue
             }
-            checked[task.id] = descriptor
         }
         return checked
     }
@@ -195,18 +222,26 @@ public struct TransferRecoveryStore: Sendable {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var stat = Darwin.stat()
-        guard fstat(fd, &stat) == 0, stat.st_mode & S_IFMT == S_IFREG else {
-            throw ProfileError("续传任务记录不是普通文件：\(file.path)")
+        guard fstat(fd, &stat) == 0, stat.st_mode & S_IFMT == S_IFREG, stat.st_nlink == 1 else {
+            throw ProfileError("续传任务记录不是独立的普通文件：\(file.path)")
         }
+        // 只有已确认身份且成功读完的文件才允许按内容错误隔离。目录、链接和 I/O 错误仍须阻断操作。
+        let data = try handle.readToEnd() ?? Data()
+        var named = Darwin.stat()
+        guard lstat(file.path, &named) == 0, named.st_dev == stat.st_dev, named.st_ino == stat.st_ino,
+              named.st_nlink == 1, named.st_size == stat.st_size, data.count == stat.st_size,
+              named.st_mtimespec.tv_sec == stat.st_mtimespec.tv_sec, named.st_mtimespec.tv_nsec == stat.st_mtimespec.tv_nsec else {
+            throw ProfileError("续传任务记录在读取时已变化：\(file.path)")
+        }
+        if let previous, previous.data == data { return previous }
         do {
-            let data = try handle.readToEnd() ?? Data()
-            if let previous, previous.data == data { return previous }
             let task = try JSONDecoder().decode(RecoverableTransfer.self, from: data)
             guard task.id == id else { throw ProfileError("续传任务标识与所在目录不匹配。") }
             try task.validate()
             return Descriptor(task: task, data: data)
         } catch {
-            throw ProfileError("无法读取续传任务记录 \(file.path)：\(error.localizedDescription)")
+            let reason = error is DecodingError ? "任务描述损坏或格式不受支持，请检查原文件后刷新。" : error.localizedDescription
+            throw RecordIssue(id: id, path: file.path, reason: reason)
         }
     }
 
@@ -333,7 +368,7 @@ public struct TransferRecoveryStore: Sendable {
             try withMetadataLock(id) {
                 guard try !exists(folder.appendingPathComponent("task.json"), as: .typeRegular),
                       try exists(checkpointURL(for: id), as: .typeRegular) else { return }
-                let checkpointLock = try RecoveryFileLock(checkpointURL(for: id).appendingPathExtension("lock"))
+                let checkpointLock = try StorageFileLock(checkpointURL(for: id).appendingPathExtension("lock"), protecting: "恢复资料")
                 try withExtendedLifetime(checkpointLock) { candidates.append(try metadataCandidate(id)) }
             }
         }
@@ -345,7 +380,7 @@ public struct TransferRecoveryStore: Sendable {
             guard try !exists(taskDirectory(expected.id).appendingPathComponent("task.json"), as: .typeRegular) else {
                 throw ProfileError("此资料已有关联任务，不能作为无任务资料清理。")
             }
-            let checkpointLock = try RecoveryFileLock(checkpointURL(for: expected.id).appendingPathExtension("lock"))
+            let checkpointLock = try StorageFileLock(checkpointURL(for: expected.id).appendingPathExtension("lock"), protecting: "恢复资料")
             try withExtendedLifetime(checkpointLock) {
                 guard try metadataCandidate(expected.id) == expected else { throw ProfileError("本地资料在预览后已变化，请重新检查。") }
                 guard Darwin.unlink(expected.path) == 0 else { throw ProfileError("无法清理本地资料：\(expected.path)") }
@@ -375,7 +410,7 @@ public struct TransferRecoveryStore: Sendable {
         guard try exists(directoryURL, as: .typeDirectory), try exists(taskDirectory(id), as: .typeDirectory) else {
             throw ProfileError("恢复资料目录已不存在。")
         }
-        let lock = try RecoveryFileLock(taskDirectory(id).appendingPathComponent("metadata.lock"))
+        let lock = try StorageFileLock(taskDirectory(id).appendingPathComponent("metadata.lock"), protecting: "恢复资料")
         return try withExtendedLifetime(lock, operation)
     }
 

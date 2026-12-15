@@ -37,11 +37,11 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         let model = configurationOnlyModel(root: root, credentials: credentials)
         let profile = ConnectionProfile(name: "Saved password", host: "127.0.0.1", username: "fixture", rememberPassword: true)
         let other = ConnectionProfile(name: "Other", host: profile.host, username: profile.username, rememberPassword: true)
-        model.save(profile, password: UUID().uuidString)
-        model.save(other, password: UUID().uuidString)
+        await model.save(profile, password: UUID().uuidString)
+        await model.save(other, password: UUID().uuidString)
         XCTAssertNil(model.errorMessage)
-        let existing = model.connect(profile)
-        let unrelated = model.connect(other)
+        let existing = try XCTUnwrap(model.connect(profile))
+        let unrelated = try XCTUnwrap(model.connect(other))
         defer { model.sessions.forEach { $0.disconnect() } }
         try await assertPasswordPromptLimit(1, for: existing)
         try await assertPasswordPromptLimit(1, for: unrelated)
@@ -50,14 +50,14 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         let file = root.appendingPathComponent("connections.json")
         let original = try Data(contentsOf: file)
         try Data("corrupt".utf8).write(to: file)
-        model.save(submission.profile, clearTemporaryPassword: submission.clearTemporaryPassword)
+        await model.save(submission.profile, clearTemporaryPassword: submission.clearTemporaryPassword)
         XCTAssertNotNil(model.errorMessage)
         existing.start()
         try await assertPasswordPromptLimit(1, for: existing)
 
         try original.write(to: file)
         model.errorMessage = nil
-        model.save(submission.profile, clearTemporaryPassword: submission.clearTemporaryPassword)
+        await model.save(submission.profile, clearTemporaryPassword: submission.clearTemporaryPassword)
         XCTAssertNil(model.errorMessage)
         XCTAssertNil(try credentials.password(for: profile))
         existing.start()
@@ -76,16 +76,16 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         let credentials = InMemorySavedPasswordCredentials()
         let model = configurationOnlyModel(root: root, credentials: credentials)
         var profile = ConnectionProfile(name: "Password storage", host: "127.0.0.1", username: "fixture")
-        model.save(profile, password: UUID().uuidString)
-        let existing = model.connect(profile)
+        await model.save(profile, password: UUID().uuidString)
+        let existing = try XCTUnwrap(model.connect(profile))
         defer { model.sessions.forEach { $0.disconnect() } }
         try await assertPasswordPromptLimit(1, for: existing)
 
         profile.rememberPassword = true
-        model.save(profile, password: UUID().uuidString)
+        await model.save(profile, password: UUID().uuidString)
         XCTAssertNil(model.errorMessage)
         profile.rememberPassword = false
-        model.save(profile)
+        await model.save(profile)
         XCTAssertNil(model.errorMessage)
         XCTAssertNil(try credentials.password(for: profile))
         existing.start()
@@ -126,15 +126,15 @@ final class SavedPasswordIntegrationTests: XCTestCase {
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
                              credentials: credentials, sessionFactory: { self.session(fixture, profile: $0, environment: $1) })
         defer { model.sessions.forEach { $0.disconnect() } }
-        model.save(profile, password: fixture.password)
+        await model.save(profile, password: fixture.password)
         XCTAssertNil(model.errorMessage)
-        let existing = model.connect(profile)
+        let existing = try XCTUnwrap(model.connect(profile))
         try await eventually(timeout: 5) { existing.state == .connected }
         existing.disconnect()
         try await eventually { !existing.isRunning }
 
         let submission = ConnectionAuthenticationChoice.sshDefaults.submission(profile: profile, password: "")
-        model.save(submission.profile, clearTemporaryPassword: submission.clearTemporaryPassword)
+        await model.save(submission.profile, clearTemporaryPassword: submission.clearTemporaryPassword)
         XCTAssertNil(model.errorMessage)
         XCTAssertNil(try credentials.password(for: profile))
         existing.start()
@@ -150,13 +150,13 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("temporary-password-\(UUID())")
         let model = temporaryPasswordModel(fixture, root: root)
         var profile = ConnectionProfile(name: "Temporary", host: "127.0.0.1", port: fixture.port, username: "password-test")
-        model.save(profile, password: fixture.password)
+        await model.save(profile, password: fixture.password)
         XCTAssertNil(model.errorMessage)
         XCTAssertFalse(try XCTUnwrap(model.profiles.first).rememberPassword)
         let persisted = try Data(contentsOf: root.appendingPathComponent("connections.json"))
         XCTAssertFalse(String(decoding: persisted, as: UTF8.self).contains(fixture.password))
         defer { model.sessions.forEach { $0.disconnect() } }
-        let first = model.connect(profile)
+        let first = try XCTUnwrap(model.connect(profile))
         try await eventually(timeout: 5) { first.state == .connected }
         let split = try XCTUnwrap(model.split(.columns))
         try await eventually { split.state == .connected }
@@ -167,12 +167,12 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         XCTAssertFalse(output(first).contains(fixture.password))
 
         profile.name = "Renamed"
-        model.save(profile)
-        let renamed = model.connect(profile)
+        await model.save(profile)
+        let renamed = try XCTUnwrap(model.connect(profile))
         try await eventually { renamed.state == .connected }
 
         let reloaded = temporaryPasswordModel(fixture, root: root)
-        let manual = reloaded.connect(try XCTUnwrap(reloaded.profiles.first))
+        let manual = try XCTUnwrap(reloaded.connect(XCTUnwrap(reloaded.profiles.first)))
         defer { manual.disconnect() }
         try await eventually { self.output(manual).contains("password:") }
         XCTAssertEqual(manual.state, .connecting)
@@ -194,12 +194,12 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         let profile = ConnectionProfile(name: "Temporary", host: "127.0.0.1", port: fixture.port, username: "password-test")
         defer { model.sessions.forEach { $0.disconnect() } }
         for change in 0..<4 {
-            model.save(profile, password: fixture.password)
-            let original = model.connect(profile)
+            await model.save(profile, password: fixture.password)
+            let original = try XCTUnwrap(model.connect(profile))
             try await eventually(timeout: 5) { original.state == .connected }
             original.disconnect()
             try await eventually { !original.isRunning }
-            if change == 3 { model.deleteConfirmed(profile) }
+            if change == 3 { await model.deleteConfirmed(profile) }
             else {
                 var changed = profile
                 switch change {
@@ -207,11 +207,11 @@ final class SavedPasswordIntegrationTests: XCTestCase {
                 case 1: changed.port = fixture.port + 1
                 default: changed.username = "other"
                 }
-                model.save(changed)
+                await model.save(changed)
             }
-            model.save(profile)
+            await model.save(profile)
             XCTAssertNil(model.errorMessage)
-            let cleared = model.connect(profile)
+            let cleared = try XCTUnwrap(model.connect(profile))
             try await eventually { self.output(cleared).contains("password:") }
             XCTAssertEqual(cleared.state, .connecting)
             cleared.disconnect()
@@ -230,11 +230,11 @@ final class SavedPasswordIntegrationTests: XCTestCase {
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
                              credentials: credentials, sessionFactory: { self.session(fixture, profile: $0, environment: $1) })
         defer { model.sessions.forEach { $0.disconnect() } }
-        model.save(profile, password: "wrong-\(UUID())")
-        let existing = model.connect(profile)
+        await model.save(profile, password: "wrong-\(UUID())")
+        let existing = try XCTUnwrap(model.connect(profile))
         try await eventually { existing.state == .failed && !existing.isRunning }
         profile.rememberPassword = true
-        model.save(profile, password: "superseded-\(UUID())")
+        await model.save(profile, password: "superseded-\(UUID())")
         XCTAssertNil(model.errorMessage)
         // 模拟保存后在应用外更新钥匙串，旧标签也必须在实际提示时取值。
         try credentials.setPassword(fixture.password, for: profile)
@@ -255,28 +255,28 @@ final class SavedPasswordIntegrationTests: XCTestCase {
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
                              credentials: credentials, sessionFactory: { self.session(fixture, profile: $0, environment: $1) })
         defer { model.sessions.forEach { $0.disconnect() } }
-        model.save(profile, password: fixture.password)
+        await model.save(profile, password: fixture.password)
         profile.rememberPassword = true
-        model.save(profile, password: fixture.password)
+        await model.save(profile, password: fixture.password)
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(try credentials.password(for: profile), fixture.password)
         profile.rememberPassword = false
-        model.save(profile)
+        await model.save(profile)
         XCTAssertNil(model.errorMessage)
         XCTAssertNil(try credentials.password(for: profile))
-        let cleared = model.connect(profile)
+        let cleared = try XCTUnwrap(model.connect(profile))
         try await eventually { self.output(cleared).contains("password:") }
         XCTAssertEqual(cleared.state, .connecting)
 
         let rejecting = temporaryPasswordModel(fixture, root: root.appendingPathComponent("rejecting"))
         defer { rejecting.sessions.forEach { $0.disconnect() } }
-        rejecting.save(profile, password: fixture.password)
+        await rejecting.save(profile, password: fixture.password)
         var remembered = profile
         remembered.rememberPassword = true
-        rejecting.save(remembered, password: fixture.password)
+        await rejecting.save(remembered, password: fixture.password)
         XCTAssertNotNil(rejecting.errorMessage)
         XCTAssertEqual(rejecting.profiles, [profile])
-        let preserved = rejecting.connect(profile)
+        let preserved = try XCTUnwrap(rejecting.connect(profile))
         try await eventually { preserved.state == .connected }
     }
 
@@ -287,21 +287,21 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         let model = temporaryPasswordModel(fixture, root: root)
         let profile = ConnectionProfile(name: "Temporary", host: "127.0.0.1", port: fixture.port, username: "password-test")
         let file = root.appendingPathComponent("connections.json")
-        model.save(profile, password: fixture.password)
+        await model.save(profile, password: fixture.password)
         let goodData = try Data(contentsOf: file)
         try Data("corrupt".utf8).write(to: file)
-        model.save(profile, password: UUID().uuidString)
+        await model.save(profile, password: UUID().uuidString)
         XCTAssertNotNil(model.errorMessage)
         try goodData.write(to: file)
         defer { model.sessions.forEach { $0.disconnect() } }
-        let preserved = model.connect(profile)
+        let preserved = try XCTUnwrap(model.connect(profile))
         try await eventually(timeout: 5) { preserved.state == .connected }
 
         let incorrect = UUID().uuidString
         model.errorMessage = nil
-        model.save(profile, password: incorrect)
+        await model.save(profile, password: incorrect)
         XCTAssertNil(model.errorMessage)
-        let rejected = model.connect(profile)
+        let rejected = try XCTUnwrap(model.connect(profile))
         try await eventually { !rejected.isRunning }
         XCTAssertEqual(rejected.state, .failed)
         XCTAssertFalse(output(rejected).contains(incorrect))
@@ -311,7 +311,7 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         try await eventually { rejected.state == .connected }
         rejected.disconnect()
         try await eventually { !rejected.isRunning }
-        model.save(profile, password: fixture.password)
+        await model.save(profile, password: fixture.password)
         XCTAssertNil(model.errorMessage)
         rejected.start()
         try await eventually(timeout: 5) { rejected.state == .connected }

@@ -12,24 +12,39 @@ struct SessionEnvironment {
 
 struct Nc2ShellApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = AppModel(
-        store: .standard, settingsStore: .standard,
-        environment: SessionEnvironment(credentials: CredentialManager(keychain: KeychainCredentials()),
-                                        directoryBookmarks: RemoteDirectoryBookmarks(store: .standard),
-                                        recovery: TransferRecoveryManager(store: .standard),
-                                        transferSettings: TransferSettingsController(store: .standard)),
-        workspaceDefaults: .standard
-    )
+    @State private var model: AppModel?
+
+    @MainActor
+    private func load() async {
+        let (connections, settings, bookmarks, transfers, recovery) = await ConfigurationIO.read {
+            (ConnectionSnapshot.read(.standard), LoadedConfiguration(TerminalSettingsStore.standard.configuration),
+             LoadedConfiguration(RemoteBookmarkStore.standard.configuration), LoadedConfiguration(TransferPreferencesStore.standard.configuration),
+             TransferRecoveryStore.standard)
+        }
+        guard !Task.isCancelled, model == nil else { return }
+        let environment = SessionEnvironment(credentials: CredentialManager(keychain: KeychainCredentials()),
+                                             directoryBookmarks: RemoteDirectoryBookmarks(bookmarks),
+                                             recovery: TransferRecoveryManager(store: recovery),
+                                             transferSettings: TransferSettingsController(transfers))
+        model = AppModel(connectionSnapshot: connections, settings: settings, environment: environment, workspaceDefaults: .standard)
+    }
 
     var body: some Scene {
         Window("Nc2Shell", id: "main") {
-            ContentView(model: model)
-                .background(WindowAttachment(delegate: delegate))
-                .onAppear { delegate.model = model }
+            if let model {
+                ContentView(model: model)
+                    .background(WindowAttachment(delegate: delegate))
+                    .onAppear { delegate.model = model }
+            } else {
+                ProgressView("正在读取本机配置…")
+                    .frame(minWidth: 980, maxWidth: .infinity, minHeight: 600, maxHeight: .infinity)
+                    .background(WorkspaceAppearance.panel)
+                    .task { await load() }
+            }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 900)
-        .commands { TerminalCommands(model: model) }
+        .commands { if let model { TerminalCommands(model: model) } }
     }
 }
 
@@ -39,7 +54,7 @@ private struct TerminalCommands: Commands {
         CommandGroup(replacing: .appSettings) {
             Button("设置…", action: model.showSettings)
                 .keyboardShortcut(",", modifiers: .command)
-                .disabled(model.editor != nil || model.settingsPresented)
+                .disabled(model.editor != nil || model.settingsPresented || model.isSavingConfiguration)
         }
         CommandGroup(replacing: .newItem) {
             command(.newConnection)
@@ -100,7 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func approveClosing() -> Bool {
         guard let model, model.lifecycle.hasActiveWork else { return true }
-        return AppModel.confirm(title: "退出 Nc2Shell？", detail: "所有 SSH 会话将断开，前台运行的远程任务可能中断。应用会等待传输停止并保存断点后退出。", action: "断开并退出")
+        return AppModel.confirm(title: "退出 Nc2Shell？", detail: "所有 SSH 会话将断开，前台运行的远程任务可能中断。应用会等待传输停止、断点和配置保存结束后退出。", action: "断开并退出")
     }
 }
 

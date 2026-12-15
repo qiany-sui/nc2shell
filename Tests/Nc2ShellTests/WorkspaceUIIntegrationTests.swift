@@ -13,7 +13,7 @@ final class WorkspaceUIIntegrationTests: XCTestCase {
         let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")),
                              sessionFactory: { profile, environment in TerminalSession(profile: profile, environment: environment) { _, _ in throw ProfileError("布局测试不连接网络") } })
-        let first = model.connect(.init(name: "布局", host: "example.test"))
+        let first = try XCTUnwrap(model.connect(.init(name: "布局", host: "example.test")))
         let second = try XCTUnwrap(model.split()), workspaceID = try XCTUnwrap(model.selectedWorkspace?.id)
         let terminals = [first.terminal, second.terminal]
         let visibility = FileVisibility(); visibility.files = false
@@ -47,7 +47,7 @@ final class WorkspaceUIIntegrationTests: XCTestCase {
                              settingsStore: TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json"))) { profile, environment in
             TerminalSession(profile: profile, environment: environment, argumentBuilder: fixture.arguments)
         }
-        let session = model.connect(ConnectionProfile(name: "UI", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key))
+        let session = try XCTUnwrap(model.connect(ConnectionProfile(name: "UI", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)))
         defer { session.disconnect() }
         for _ in 0..<150 {
             if session.files.isConnected && !session.files.isLoading { break }
@@ -153,7 +153,7 @@ final class WorkspaceUIIntegrationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
-        let session = model.connect(ConnectionProfile(name: "UI", host: "unused.test", identityFile: "/nonexistent/nc2shell-ui-key"))
+        let session = try XCTUnwrap(model.connect(ConnectionProfile(name: "UI", host: "unused.test", identityFile: "/nonexistent/nc2shell-ui-key")))
         let host = NSHostingView(rootView: ContentView(model: model))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 650), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

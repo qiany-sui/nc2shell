@@ -30,8 +30,8 @@ package struct ConfigurationRevision: Equatable {
 }
 
 package struct ConfigurationFile<Value: Codable> {
-    private let url: URL
-    private let initial: Value
+    package let url: URL
+    package let initial: Value
     private let validate: (Value) throws -> Value
 
     package init(url: URL, initial: Value, validate: @escaping (Value) throws -> Value) {

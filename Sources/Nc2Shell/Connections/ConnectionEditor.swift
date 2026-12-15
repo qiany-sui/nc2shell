@@ -29,27 +29,32 @@ enum ConnectionAuthenticationChoice: String, CaseIterable, Identifiable {
 
 struct ConnectionEditor: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject var model: AppModel
     @State private var profile: ConnectionProfile
     @State private var port: String
     @State private var error: String?
     @State private var password = ""
     @State private var authentication: ConnectionAuthenticationChoice
     @State private var showBackupPassword: Bool
+    @State private var isSaving = false
     @State private var confirmPasswordRemoval = false
     @State private var connectAfterPasswordRemoval = false
     private let isNew: Bool
     private let hasExistingPassword: Bool
-    let onSave: (ConnectionProfile, String?, Bool, Bool) throws -> Void
+    private let rememberedAccount: ConnectionAccount?
+    private let needsReview: Bool
 
-    init(profile: ConnectionProfile, hasTemporaryPassword: Bool = false,
-         onSave: @escaping (ConnectionProfile, String?, Bool, Bool) throws -> Void) {
+    init(profile: ConnectionProfile, model: AppModel) {
+        self.model = model
+        let hasTemporaryPassword = model.hasTemporaryPassword(for: profile)
+        needsReview = model.pendingCredentials.contains(profile.account)
         _profile = State(initialValue: profile)
         _port = State(initialValue: String(profile.port))
         isNew = profile.name.isEmpty
         hasExistingPassword = profile.rememberPassword || hasTemporaryPassword
+        rememberedAccount = profile.rememberPassword ? profile.account : nil
         _authentication = State(initialValue: .initial(profile: profile, hasTemporaryPassword: hasTemporaryPassword))
         _showBackupPassword = State(initialValue: profile.rememberPassword || hasTemporaryPassword)
-        self.onSave = onSave
     }
 
     var body: some View {
@@ -104,23 +109,25 @@ struct ConnectionEditor: View {
                     Spacer()
                     Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                         .buttonStyle(WorkspaceFormButtonStyle())
-                    Button("保存") { save() }.keyboardShortcut(.defaultAction)
+                    Button(isSaving ? "保存中…" : "保存") { save() }.keyboardShortcut(.defaultAction)
                         .buttonStyle(WorkspaceFormButtonStyle())
                     Button("保存并连接") { save(connectAfterSaving: true) }
                         .buttonStyle(WorkspaceFormButtonStyle(primary: true))
+                        .disabled(!model.canConnect(profile))
                 }
             }.padding(.horizontal, 20).padding(.vertical, 10)
                 .overlay(alignment: .top) { WorkspaceAppearance.line.frame(height: 1) }
         }.frame(width: 600).frame(minHeight: 540, idealHeight: 640, maxHeight: 720).background(WorkspaceAppearance.panel)
             .foregroundStyle(WorkspaceAppearance.text).font(.system(size: 13))
             .tint(WorkspaceAppearance.accent).environment(\.colorScheme, .dark)
-            .alert("改用 SSH 默认配置？", isPresented: $confirmPasswordRemoval) {
+            .disabled(isSaving).interactiveDismissDisabled(isSaving)
+            .alert("移除原账户已保存的密码？", isPresented: $confirmPasswordRemoval) {
                 Button("取消", role: .cancel) {}
                 Button(connectAfterPasswordRemoval ? "移除密码、保存并连接" : "移除已保存密码并保存", role: .destructive) {
                     save(confirmedPasswordRemoval: true, connectAfterSaving: connectAfterPasswordRemoval)
                 }
             } message: {
-                Text("将移除此连接在 App 中记住的账号密码，之后需要时重新输入。系统 SSH 配置和私钥文件不会被修改。")
+                Text("将移除原账户在 App 中保存的密码。系统 SSH 配置和私钥文件不会被修改。")
             }
     }
 
@@ -161,7 +168,7 @@ struct ConnectionEditor: View {
                 DisclosureGroup(isExpanded: $showBackupPassword) {
                     passwordFields.padding(.top, 8)
                 } label: {
-                    Text(hasExistingPassword || !password.isEmpty ? "备用账号密码 · 已配置" : profile.rememberPassword ? "备用账号密码 · 待填写" : "备用账号密码 · 可选")
+                    Text(!password.isEmpty || (hasExistingPassword && !needsReview) ? "备用账号密码 · 已配置" : profile.rememberPassword ? "备用账号密码 · 待填写" : "备用账号密码 · 可选")
                 }.font(.system(size: 12)).foregroundStyle(WorkspaceAppearance.secondary)
             case .sshDefaults:
                 helpText("使用系统 SSH 配置、默认密钥与密钥代理；需要密码或私钥口令时，在连接过程中输入。")
@@ -174,7 +181,8 @@ struct ConnectionEditor: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 16) {
                 field("账号密码") {
-                    SecureField("密码", text: $password, prompt: Text(hasExistingPassword ? "留空保留同账户已有密码" : "可选，留空在连接时输入"))
+                    let hint = hasExistingPassword ? "留空保留同账户已有密码" : "可选，留空在连接时输入"
+                    SecureField("密码", text: $password, prompt: Text(needsReview ? "上次保存未完成，请重新输入" : hint))
                 }.frame(width: 354)
                 WorkspaceFormToggle(title: "记住密码", isOn: $profile.rememberPassword)
             }
@@ -216,12 +224,22 @@ struct ConnectionEditor: View {
             profile.port = value
             let submission = authentication.submission(profile: profile, password: password)
             let validated = try submission.profile.validated()
-            if authentication == .sshDefaults, hasExistingPassword, !confirmedPasswordRemoval {
+            let removingRemembered = rememberedAccount.map { $0 != validated.account || !validated.rememberPassword } ?? false
+            if !confirmedPasswordRemoval, removingRemembered || (authentication == .sshDefaults && hasExistingPassword) {
                 connectAfterPasswordRemoval = connectAfterSaving
                 confirmPasswordRemoval = true
                 return
             }
-            try onSave(validated, submission.password, submission.clearTemporaryPassword, connectAfterSaving)
+            guard !isSaving else { return }
+            isSaving = true
+            Task {
+                defer { isSaving = false }
+                do {
+                    try await model.saveConnection(validated, password: submission.password,
+                                                   clearTemporaryPassword: submission.clearTemporaryPassword,
+                                                   connectAfterSaving: connectAfterSaving)
+                } catch { self.error = error.localizedDescription }
+            }
         } catch { self.error = error.localizedDescription }
     }
 

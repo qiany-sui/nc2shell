@@ -6,27 +6,23 @@ final class TransferSettingsController: ObservableObject {
     @Published private(set) var preferences: TransferPreferences
     @Published var error: String?
     let limiter: TransferBandwidthLimiter
-    let store: TransferPreferencesStore
+    let file: ConfigurationFile<TransferPreferences>
     private(set) var revision: ConfigurationRevision?
 
-    init(store: TransferPreferencesStore) {
-        self.store = store
-        var initial = TransferPreferences()
-        var loadError: String?
-        do { (initial, revision) = try store.configuration.read() }
-        catch { loadError = "读取传输设置失败，暂用默认值且不会覆盖原文件：\(error.localizedDescription)\n\(store.fileURL.path)" }
+    init(_ snapshot: LoadedConfiguration<TransferPreferences>) {
+        file = snapshot.file
+        revision = snapshot.revision
+        let initial = snapshot.value
         preferences = initial
         limiter = TransferBandwidthLimiter(uploadBytesPerSecond: UInt64(initial.uploadLimitKiB) * 1024,
                                            downloadBytesPerSecond: UInt64(initial.downloadLimitKiB) * 1024)
-        error = loadError
+        if let failure = snapshot.error {
+            error = "读取传输设置失败，暂用默认值且不会覆盖原文件：\(failure)\n\(snapshot.file.url.path)"
+        }
     }
 
-    func persist(_ value: TransferPreferences) throws {
-        guard let revision else { throw ProfileError(error ?? "无法读取传输设置。") }
-        self.revision = try store.configuration.save(value, replacing: revision)
-    }
-
-    func applyPreferences(_ value: TransferPreferences) {
+    func applyPreferences(_ value: TransferPreferences, revision: ConfigurationRevision? = nil) {
+        if let revision { self.revision = revision }
         // 所有会话共享此实例，保存时更新额度并唤醒已有等待者。
         limiter.setLimits(uploadBytesPerSecond: UInt64(value.uploadLimitKiB) * 1024,
                           downloadBytesPerSecond: UInt64(value.downloadLimitKiB) * 1024)

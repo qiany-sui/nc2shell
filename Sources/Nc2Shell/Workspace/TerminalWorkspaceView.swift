@@ -164,8 +164,9 @@ private struct SessionPane: View {
                         if AppModel.confirm(title: "断开当前连接？", detail: "前台运行的远程任务可能中断。", action: "断开") { session.disconnect() }
                     }.disabled(session.state == .disconnecting && session.runtime.process?.running == true)
                 } else {
-                    Button("重新连接") { session.start() }
-                    Button("手动认证重新连接") { session.start(useRememberedPassword: false) }
+                    Button("重新连接") { model.reconnect(session) }.disabled(!model.canConnect(session.profile))
+                    Button("手动认证重新连接") { model.reconnect(session, useRememberedPassword: false) }
+                        .disabled(!model.canConnect(session.profile))
                 }
                 Button("关闭此窗格", action: close)
             } label: { Image(systemName: "ellipsis").frame(width: 24, height: 24) }
@@ -274,25 +275,26 @@ struct TerminalFailureButtons: View {
         HStack(spacing: 6) {
             Button {
                 guard isCurrentFailure else { return }
-                session.start()
+                model.reconnect(session)
             } label: {
                 Text("重新连接").foregroundStyle(Color(nsColor: WorkspaceAppearance.terminal))
             }
             .buttonStyle(.borderedProminent).tint(WorkspaceAppearance.accent)
-            Button("手动认证", action: authenticateManually)
+            .disabled(!model.canConnect(session.profile))
+            Button("手动认证", action: authenticateManually).disabled(!model.canConnect(session.profile))
             Button("编辑连接", action: editConnection).disabled(editableProfile == nil)
         }.fixedSize()
     }
 
     func authenticateManually() {
-        guard isCurrentFailure else { return }
+        guard isCurrentFailure, model.canConnect(session.profile) else { return }
         model.workspace.focus(session.id)
-        session.start(useRememberedPassword: false)
+        model.reconnect(session, useRememberedPassword: false)
     }
 
     func editConnection() {
         // 旧会话持有连接快照，编辑时再次查找仍存在的当前配置。
-        guard let profile = editableProfile else { return }
+        guard !model.isSavingConfiguration, model.storageError == nil, let profile = editableProfile else { return }
         model.editor = profile
     }
 }

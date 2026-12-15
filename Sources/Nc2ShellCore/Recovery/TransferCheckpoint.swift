@@ -7,7 +7,7 @@ public final class TransferCheckpoint: @unchecked Sendable {
     public let fileURL: URL
     let onReusedBytes: @Sendable (UInt64) -> Void
     private let lock = NSLock()
-    private var fileLock: RecoveryFileLock?
+    private var fileLock: StorageFileLock?
     private var original: Data?
     private var document = Document()
     private var requestedAttributes: TransferAttributeOptions?
@@ -158,7 +158,7 @@ public final class TransferCheckpoint: @unchecked Sendable {
         guard lock.try() else { throw SFTPError.message("此续传记录正在使用。") }
         do {
             try validateParent()
-            fileLock = try RecoveryFileLock(fileURL.appendingPathExtension("lock"))
+            fileLock = try StorageFileLock(fileURL.appendingPathExtension("lock"), protecting: "恢复资料")
             if requiringUnchanged {
                 // 收尾时只接受刚才实际执行过的那份资料，不能重新载入另一份删除意图。
                 guard try readData() == original else { throw SFTPError.message("清理期间检查点已变化，请重新检查。") }

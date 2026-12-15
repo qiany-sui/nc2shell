@@ -8,6 +8,10 @@ final class AppLifecycle {
     private let reservations: TransferPathReservations
     private var observers: Set<AnyCancellable> = []
     var onAllWorkEnded: (() -> Void)?
+    private(set) var isTerminating = false
+    var configurationActive = false {
+        didSet { if !configurationActive { notifyIfIdle() } }
+    }
 
     init(workspace: WorkspaceModel, recovery: TransferRecoveryManager, reservations: TransferPathReservations) {
         self.workspace = workspace
@@ -20,9 +24,10 @@ final class AppLifecycle {
             .sink { [weak self] _ in self?.notifyIfIdle() }.store(in: &observers)
     }
 
-    var hasActiveWork: Bool { workspace.hasRunningSessions || !recovery.activeIDs.isEmpty || !reservations.isIdle }
+    var hasActiveWork: Bool { configurationActive || workspace.hasRunningSessions || !recovery.activeIDs.isEmpty || !reservations.isIdle }
 
     func disconnectAll() {
+        if onAllWorkEnded != nil { isTerminating = true }
         workspace.sessions.filter { $0.isRunning }.forEach { $0.disconnect() }
         // 确认框运行期间工作可能已经结束，此时不会再收到新的结束通知。
         notifyIfIdle()

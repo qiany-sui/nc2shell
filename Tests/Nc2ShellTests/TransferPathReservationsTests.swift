@@ -5,8 +5,8 @@ import Nc2ShellCore
 
 final class TransferPathReservationsTests: XCTestCase {
     @MainActor
-    private func scopes(_ local: String, _ remote: String, upload: Bool) throws -> [TransferPathReservations.Scope] {
-        try TransferPathReservations.Scope.capture(roots: [.init(localPath: local, remotePath: remote)], upload: upload)
+    private func scopes(_ local: String, _ remote: String, upload: Bool) throws -> TransferPathReservations.ScopeSet {
+        try .init(TransferPathReservations.Scope.capture(roots: [.init(localPath: local, remotePath: remote)], upload: upload))
     }
 
     @MainActor
@@ -55,7 +55,7 @@ final class TransferPathReservationsTests: XCTestCase {
         let reservations = TransferPathReservations()
         let roots = [RecoverableTransfer.Root(localPath: "/local/first", remotePath: "/files/a\nb"),
                      RecoverableTransfer.Root(localPath: "/local/second", remotePath: "/files/second")]
-        XCTAssertTrue(reservations.acquire(id: UUID(), scopes: try TransferPathReservations.Scope.capture(roots: roots, upload: true)))
+        XCTAssertTrue(reservations.acquire(id: UUID(), scopes: try .init(TransferPathReservations.Scope.capture(roots: roots, upload: true))))
         XCTAssertTrue(reservations.acquire(id: UUID(), scopes: try scopes("/local/output-a", "/files/a", upload: false)))
         XCTAssertFalse(reservations.acquire(id: UUID(), scopes: try scopes("/local/output-full", "/files/a\nb", upload: false)))
         XCTAssertFalse(reservations.acquire(id: UUID(), scopes: try scopes("/local/output-second", "/files/second", upload: false)))
@@ -92,10 +92,11 @@ final class TransferPathReservationsTests: XCTestCase {
         try manager.createDirectory(at: second, withIntermediateDirectories: true)
         defer { try? manager.removeItem(at: root) }
         try manager.createSymbolicLink(at: alias, withDestinationURL: first)
-        let captured = try scopes(alias.appendingPathComponent("new\nfile").path, "/remote/source", upload: false)
+        let path = alias.appendingPathComponent("new\nfile").path
+        let captured = try TransferPathReservations.Scope.capture(roots: [.init(localPath: path, remotePath: "/remote/source")], upload: false)
         for scope in captured { XCTAssertNoThrow(try scope.revalidate()) }
         let reservations = TransferPathReservations()
-        XCTAssertTrue(reservations.acquire(id: UUID(), scopes: captured))
+        XCTAssertTrue(reservations.acquire(id: UUID(), scopes: .init(captured)))
         XCTAssertFalse(reservations.acquire(id: UUID(), scopes: try scopes(first.appendingPathComponent("new\nfile").path, "/remote/other", upload: false)))
         try manager.removeItem(at: alias)
         try manager.createSymbolicLink(at: alias, withDestinationURL: second)
@@ -117,7 +118,7 @@ final class TransferPathReservationsTests: XCTestCase {
         XCTAssertFalse(reservations.acquireExclusive(id: exclusive))
         reservations.release(id: exclusive)
         XCTAssertTrue(reservations.isIdle)
-        XCTAssertTrue(reservations.acquire(id: exclusive, scopes: []))
+        XCTAssertTrue(reservations.acquire(id: exclusive, scopes: .init([])))
         XCTAssertFalse(reservations.acquire(id: UUID(), scopes: try scopes("/local/other", "/remote/other", upload: true)))
         reservations.release(id: exclusive)
         XCTAssertTrue(reservations.isIdle)
@@ -136,7 +137,7 @@ final class TransferPathReservationsTests: XCTestCase {
         XCTAssertEqual(idle, [], "通知不能同步重入调度器")
         try await eventually { idle.count == 1 }
         XCTAssertEqual(idle, [false])
-        XCTAssertFalse(reservations.acquire(id: second, scopes: []))
+        XCTAssertFalse(reservations.acquire(id: second, scopes: .init([])))
         reservations.release(id: UUID())
         try await Task.sleep(nanoseconds: 5_000_000)
         XCTAssertEqual(idle, [false], "失败预约和重复释放不应制造调度循环")

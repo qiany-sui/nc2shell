@@ -45,7 +45,7 @@ final class TerminalFeaturesTests: XCTestCase {
         let root = try temporaryDirectory()
         let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
                              settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
-        let first = model.connect(.init(name: "布局", host: "example.test"))
+        let first = try XCTUnwrap(model.connect(.init(name: "布局", host: "example.test")))
         let workspaceID = try XCTUnwrap(model.selectedWorkspace?.id)
         let second = try XCTUnwrap(model.split())
         let terminals = [first.terminal, second.terminal]
@@ -66,7 +66,7 @@ final class TerminalFeaturesTests: XCTestCase {
         model.sidebarVisible = false
         _ = model.split(.columns)
         XCTAssertFalse(model.sidebarVisible || model.filesVisible)
-        let third = model.connect(.init(name: "其他标签", host: "other.test"))
+        let third = try XCTUnwrap(model.connect(.init(name: "其他标签", host: "other.test")))
         XCTAssertFalse(model.sidebarVisible, "进入前收起的连接栏应保持收起")
         XCTAssertTrue(model.filesVisible)
         model.workspace.selectWorkspace(workspaceID)
@@ -83,7 +83,7 @@ final class TerminalFeaturesTests: XCTestCase {
         let root = try temporaryDirectory()
         let model = makeTestApp(store: ConnectionStore(fileURL: root.appendingPathComponent("connections.json")),
                              settingsStore: TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json")))
-        let first = model.connect(.init(name: "A", host: "example.test"))
+        let first = try XCTUnwrap(model.connect(.init(name: "A", host: "example.test")))
         let firstTerminal = first.terminal
         let workspaceID = try XCTUnwrap(model.selectedWorkspace?.id)
         let second = try XCTUnwrap(model.split(.columns))
@@ -97,7 +97,7 @@ final class TerminalFeaturesTests: XCTestCase {
         _ = model.split(.rows)
         XCTAssertEqual(model.sessions.count, 2, "切换方向不能创建第三个会话")
         XCTAssertEqual(model.selectedWorkspace?.axis, .rows)
-        let third = model.connect(.init(name: "B", host: "other.test"))
+        let third = try XCTUnwrap(model.connect(.init(name: "B", host: "other.test")))
         model.workspace.selectWorkspace(workspaceID)
         XCTAssertTrue(model.selectedSession === first)
         XCTAssertTrue(first.terminal === firstTerminal)
@@ -263,12 +263,12 @@ final class TerminalFeaturesTests: XCTestCase {
     }
 
     @MainActor
-    func testOptionBehaviorChangesNativeKeyRoutingAndAppliesToExistingAndNewSessions() throws {
+    func testOptionBehaviorChangesNativeKeyRoutingAndAppliesToExistingAndNewSessions() async throws {
         _ = NSApplication.shared
         let root = try temporaryDirectory()
         let store = TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json"))
         let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")), settingsStore: store)
-        let first = model.connect(.init(name: "A", host: "example.test")), view = first.terminal
+        let first = try XCTUnwrap(model.connect(.init(name: "A", host: "example.test"))), view = first.terminal
         let capture = TerminalInputCapture()
         view.terminalDelegate = capture
         let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .option, timestamp: 0,
@@ -277,15 +277,15 @@ final class TerminalFeaturesTests: XCTestCase {
         XCTAssertEqual(capture.bytes, [0x1b, 0x62])
         capture.bytes = []
         let settings = try JSONDecoder().decode(TerminalPreferences.self, from: behaviorSettingsData())
-        try model.saveSettings(terminal: settings, transfer: model.transferSettings.preferences)
+        try await model.saveSettings(terminal: settings, transfer: model.transferSettings.preferences)
         XCTAssertTrue(first.terminal === view)
         view.keyDown(with: event)
         XCTAssertEqual(String(decoding: capture.bytes, as: UTF8.self), "∫")
-        let second = model.connect(.init(name: "B", host: "example.test"))
+        let second = try XCTUnwrap(model.connect(.init(name: "B", host: "example.test")))
         XCTAssertFalse(second.terminal.optionAsMetaKey)
         XCTAssertEqual(second.terminal.getTerminal().options.scrollback, 50_000)
         XCTAssertEqual(try store.load(), settings)
-        try model.saveSettings(terminal: TerminalPreferences(), transfer: model.transferSettings.preferences)
+        try await model.saveSettings(terminal: TerminalPreferences(), transfer: model.transferSettings.preferences)
         XCTAssertTrue(view.optionAsMetaKey)
         XCTAssertTrue(second.terminal.optionAsMetaKey)
         XCTAssertEqual(second.terminal.getTerminal().options.scrollback, 10_000)
@@ -309,7 +309,7 @@ final class TerminalFeaturesTests: XCTestCase {
         let root = try temporaryDirectory()
         let model = makeTestApp(store: ConnectionStore(fileURL: root.appendingPathComponent("connections.json")),
                              settingsStore: TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json")))
-        let first = model.connect(.init(name: "A", host: "example.test"))
+        let first = try XCTUnwrap(model.connect(.init(name: "A", host: "example.test")))
         let second = try XCTUnwrap(model.split(.columns))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -344,7 +344,7 @@ final class TerminalFeaturesTests: XCTestCase {
         let root = try temporaryDirectory()
         let model = makeTestApp(store: ConnectionStore(fileURL: root.appendingPathComponent("connections.json")),
                              settingsStore: TerminalSettingsStore(fileURL: root.appendingPathComponent("settings.json")))
-        let first = model.connect(.init(name: "A", host: "example.test")), terminal = model.selectedSession!.terminal
+        let first = try XCTUnwrap(model.connect(.init(name: "A", host: "example.test"))), terminal = model.selectedSession!.terminal
         XCTAssertEqual(first.terminal.font.pointSize, 16, "首次启动的默认字号应为16pt")
         first.adapter.changeFontSize(by: 2)
         first.adapter.resetFontSize()
@@ -352,14 +352,14 @@ final class TerminalFeaturesTests: XCTestCase {
         var settings = TerminalPreferences()
         settings.theme = .light
         settings.fontSize = 19
-        try model.saveSettings(terminal: settings, transfer: model.transferSettings.preferences)
+        try await model.saveSettings(terminal: settings, transfer: model.transferSettings.preferences)
         XCTAssertTrue(first.terminal === terminal)
         XCTAssertEqual(first.terminal.font.pointSize, 19)
         XCTAssertEqual(first.terminal.nativeBackgroundColor, TerminalTheme.light.background)
         first.adapter.changeFontSize(by: 2)
         first.adapter.resetFontSize()
         XCTAssertEqual(first.terminal.font.pointSize, 19)
-        let next = model.connect(.init(name: "B", host: "example.test"))
+        let next = try XCTUnwrap(model.connect(.init(name: "B", host: "example.test")))
         XCTAssertEqual(next.terminal.font.pointSize, 19)
         XCTAssertEqual(next.terminal.nativeBackgroundColor, TerminalTheme.light.background)
     }

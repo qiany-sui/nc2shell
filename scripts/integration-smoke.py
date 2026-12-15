@@ -259,6 +259,7 @@ class FixtureSFTP(paramiko.SFTPServerInterface):
 
 
 auth_stats_lock = threading.Lock()
+shutdown_timeout = threading.Event()
 
 
 class Server(paramiko.ServerInterface):
@@ -468,10 +469,21 @@ def serve_connection(connection, host_key, client_key, password, directory):
         if transport.is_active() and not channel.closed:
             # PTY EOF 可能早于 waitpid 可见，必须等退出码再关闭通道。
             try:
-                channel.send_exit_status(child.wait(timeout=1))
+                status = child.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                pass
-        channel.close()
+                return
+            channel.send_exit_status(status)
+            channel.close()
+            # OpenSSH 仍可能在向慢终端写入。关闭同一连接的子通道后，让客户端排空输出并主动结束连接。
+            deadline = time.monotonic() + 10
+            while transport.is_active():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    shutdown_timeout.set()
+                    break
+                auxiliary = transport.accept(min(remaining, 0.2))
+                if auxiliary is not None:
+                    auxiliary.close()
     except (EOFError, OSError, paramiko.SSHException):
         pass
     finally:
@@ -549,7 +561,9 @@ if [ -n "${NC2_TEST_TMUX_BIN-}" ]; then export PATH="$NC2_TEST_TMUX_BIN:$PATH"; 
         finally:
             listener.close()
             for worker in workers:
-                worker.join(timeout=3)
+                worker.join(timeout=12)
+        if shutdown_timeout.is_set():
+            raise SystemExit("回环 SSH 客户端未在期限内完成通道关闭。")
         raise SystemExit(result.returncode)
 
 

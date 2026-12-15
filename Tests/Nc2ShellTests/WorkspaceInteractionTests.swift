@@ -8,10 +8,10 @@ final class WorkspaceInteractionTests: XCTestCase {
         let model = isolatedModel()
         let profile = ConnectionProfile(name: "Example", host: "same.example")
         let another = ConnectionProfile(name: "Example", host: "same.example")
-        let first = model.connect(profile)
+        let first = try XCTUnwrap(model.connect(profile))
         let split = try XCTUnwrap(model.split())
-        let second = model.connect(profile)
-        let different = model.connect(another)
+        let second = try XCTUnwrap(model.connect(profile))
+        let different = try XCTUnwrap(model.connect(another))
 
         XCTAssertEqual(model.workspace.workspaces(for: profile).count, 2)
         model.selectExistingWorkspace(for: profile)
@@ -89,11 +89,11 @@ final class WorkspaceInteractionTests: XCTestCase {
     }
 
     @MainActor
-    func testTopPlusUsesTheSameDestinationAsItsHint() throws {
+    func testTopPlusUsesTheSameDestinationAsItsHint() async throws {
         let model = isolatedModel()
         XCTAssertEqual(model.workspaceAddTitle, "新建连接")
         let profile = ConnectionProfile(name: "Demo", host: "example.test")
-        model.save(profile)
+        await model.save(profile)
         XCTAssertEqual(model.workspaceAddTitle, "新建会话")
         _ = model.connect(profile)
         model.selectedProfileID = nil

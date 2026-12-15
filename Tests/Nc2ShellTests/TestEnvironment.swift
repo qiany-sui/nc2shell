@@ -7,7 +7,25 @@ struct NoKeychainCredentials: ConnectionCredentials {
     func setPassword(_ password: String?, for profile: ConnectionProfile) throws { throw ProfileError("临时密码不应写入钥匙串") }
 }
 
+// 夹具直接构造已读取的临时快照，与应用后台加载后交给控制器的输入一致。
+extension TransferSettingsController {
+    convenience init(store: TransferPreferencesStore) { self.init(LoadedConfiguration(store.configuration)) }
+}
+
+extension RemoteDirectoryBookmarks {
+    convenience init(store: RemoteBookmarkStore) { self.init(LoadedConfiguration(store.configuration)) }
+}
+
 extension XCTestCase {
+    @MainActor
+    func assertConfigurationRejected(_ operation: () async throws -> Void, file: StaticString = #filePath, line: UInt = #line,
+                                     check: (Error) -> Void = { _ in }) async {
+        do {
+            try await operation()
+            XCTFail("不应接受此配置变更", file: file, line: line)
+        } catch { check(error) }
+    }
+
     @MainActor
     func makeTestEnvironment(credentials: ConnectionCredentials = NoKeychainCredentials(),
                              recovery: TransferRecoveryManager? = nil,
@@ -41,14 +59,15 @@ extension XCTestCase {
                          }
                      }) -> AppModel {
         let environment = makeTestEnvironment(credentials: credentials, recovery: recovery, transferSettings: transferSettings)
-        return AppModel(store: store, settingsStore: settingsStore, environment: environment,
+        return AppModel(connectionSnapshot: .read(store), settings: LoadedConfiguration(settingsStore.configuration),
+                        environment: environment,
                         workspaceDefaults: workspaceDefaults, sessionFactory: sessionFactory)
     }
 }
 
 extension TerminalSession {
     var temporaryPassword: String? {
-        if case .temporary(let value) = runtime.authentication.source { return value }
+        if case .temporary(let value, _) = runtime.authentication.source { return value }
         return nil
     }
 }

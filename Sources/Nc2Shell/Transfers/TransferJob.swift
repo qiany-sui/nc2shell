@@ -21,27 +21,64 @@ final class TransferRequest {
     }
 }
 
+struct TransferPaths: Sendable {
+    typealias Scope = TransferPathReservations.Scope
+    // 串行采集并按提交顺序交给主线程，避免不同窗格中较小的任务先占用相同目标。
+    static let queue = DispatchQueue(label: "nc2shell.transfer-paths", qos: .userInitiated)
+    let localPaths: [String]
+    let localURLs: [URL]
+    let scopesByRoot: [[Scope]]
+    let scopes: TransferPathReservations.ScopeSet
+
+    init(record: RecoverableTransfer, confirmedDestination: URL?) throws {
+        if let confirmedDestination {
+            guard record.roots.count == 1,
+                  confirmedDestination.standardizedFileURL.resolvingSymlinksInPath() ==
+                    URL(fileURLWithPath: record.roots[0].localPath).standardizedFileURL.resolvingSymlinksInPath() else {
+                throw ProfileError("Finder 断点与原下载位置绑定，请重新确认原目标后续传；更换目标请重新下载。")
+            }
+        }
+        localPaths = record.roots.map { TransferCheckpoint.canonicalLocal($0.localPath) }
+        localURLs = record.roots.map { URL(fileURLWithPath: $0.localPath) }
+        scopesByRoot = try record.roots.map { try Scope.capture(roots: [$0], upload: record.direction == .upload) }
+        let all = scopesByRoot.flatMap { $0 }
+        scopes = .init(all)
+        for scope in all { try scope.revalidate() }
+    }
+
+    func revalidate(root index: Int? = nil) async throws {
+        let selected = index.map { scopesByRoot[$0...$0] } ?? scopesByRoot[...]
+        try await withCheckedThrowingContinuation { continuation in
+            Self.queue.async {
+                continuation.resume(with: Result {
+                    for group in selected {
+                        for scope in group { try scope.revalidate() }
+                    }
+                })
+            }
+        }
+    }
+}
+
 @MainActor
 final class TransferJob {
     let request: TransferRequest
     let item: TransferQueueItem
     private let progress: TransferProgress
     let batch: RemoteDownloadBatch?
-    private let localPaths: [String]
-    private let scopesByRoot: [[TransferPathReservations.Scope]]
-    var scopes: [TransferPathReservations.Scope] { scopesByRoot.flatMap { $0 } }
+    var paths: TransferPaths?
+    var stoppedWhilePreparing: Error?
+    var pausedInQueue = false
     let conflicts: TransferConflictPrompt
     var client: SFTPClient?
     private(set) var cancelRequested = false
     private var record: RecoverableTransfer { request.ticket.record }
 
-    init(request: TransferRequest, directory: RemoteBrowserModel, batch: RemoteDownloadBatch?) throws {
+    init(request: TransferRequest, directory: RemoteBrowserModel, batch: RemoteDownloadBatch?) {
         self.request = request
         self.batch = batch
         let record = request.ticket.record
         let upload = record.direction == .upload
-        localPaths = record.roots.map { TransferCheckpoint.canonicalLocal($0.localPath) }
-        scopesByRoot = try record.roots.map { try TransferPathReservations.Scope.capture(roots: [$0], upload: upload) }
         let local = record.roots.map(\.localPath).joined(separator: "\n")
         let remote = record.roots.map(\.remotePath).joined(separator: "\n")
         item = TransferQueueItem(connectionID: directory.connectionID, name: record.name,
@@ -64,9 +101,9 @@ final class TransferJob {
         client?.cancel()
     }
 
-    func estimate(_ client: SFTPClient) async throws -> UInt64? {
+    func estimate(_ client: SFTPClient, paths: TransferPaths) async throws -> UInt64? {
         if record.direction == .upload {
-            return try await client.estimateUploadBytes(record.roots.map { URL(fileURLWithPath: $0.localPath) })
+            return try await client.estimateUploadBytes(paths.localURLs)
         }
         return try await client.estimateDownloadBytes(record.roots.map(\.remotePath))
     }
@@ -78,17 +115,20 @@ final class TransferJob {
         return try await conflicts.resolve(conflict)
     }
 
-    func transfer(_ client: SFTPClient, onPosition: () throws -> Void) async throws -> TransferResult {
-        let checkpoint = try await request.ticket.manager.checkpoint(request.ticket, binding: localPaths) { [progress] in progress.reuse($0) }
+    func transfer(_ client: SFTPClient, paths: TransferPaths, requireCurrent: () throws -> Void,
+                  onPosition: () -> Void) async throws -> TransferResult {
+        let checkpoint = try await request.ticket.manager.checkpoint(request.ticket, binding: paths.localPaths) { [progress] in progress.reuse($0) }
         defer { progress.flush() }
         var completed: UInt64 = 0, skipped = 0
         for (index, root) in record.roots.enumerated() {
-            let local = URL(fileURLWithPath: root.localPath)
+            // 上一项可能长时间等待冲突选择。每个根开始前再次检查预约目录和当前连接。
+            try requireCurrent()
+            try await paths.revalidate(root: index)
+            try requireCurrent()
+            let local = paths.localURLs[index]
             let name = record.direction == .upload ? local.lastPathComponent : (root.remotePath as NSString).lastPathComponent
             item.position = .init(name: name, index: (batch?.completed ?? index) + 1, count: batch?.count ?? record.roots.count)
-            try onPosition()
-            // 上一项可能长时间等待冲突选择。每个根开始前再次检查它自己入队时预约的目录。
-            for scope in scopesByRoot[index] { try scope.revalidate() }
+            onPosition()
             let baseline = completed
             let report: SFTPClient.Progress = { [progress] bytes in
                 progress.update(baseline.addingProgress(bytes))

@@ -126,12 +126,36 @@ final class TransferRecoveryIntegrationTests: XCTestCase {
         model.recoverTransfer(download.id)
         XCTAssertEqual(model.transferItems.count, before)
         model.recoverTransfer(download.id, confirmedDestination: root.appendingPathComponent("downloads/wrong.txt"))
+        try await eventually { manager.activeIDs.isEmpty && model.error?.contains("原下载位置") == true }
         XCTAssertEqual(model.transferItems.count, before)
         model.recoverTransfer(download.id, confirmedDestination: URL(fileURLWithPath: download.roots[0].localPath))
         try await eventually { model.transferItems.last?.state == .completed }
         XCTAssertEqual(callbacks, [1, 1])
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: download.roots[0].localPath)), Data((download.roots[0].remotePath as NSString).lastPathComponent.utf8))
         XCTAssertFalse(try manager.store.load().contains { $0.id == download.id })
+    }
+
+    @MainActor
+    func testInvalidDescriptorDoesNotBlockAnUnrelatedUpload() async throws {
+        let (session, model, manager, root) = try await connected()
+        defer { model.disconnect(); session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("local/b.txt")
+        try Data([2]).write(to: source)
+        let bad = RecoverableTransfer(account: .init(profile: session.profile), name: "a", direction: .upload,
+                                      roots: [.init(localPath: root.appendingPathComponent("local/a.txt").path, remotePath: "/a")])
+        try manager.store.save(bad)
+        manager.refresh()
+        await manager.waitForUpdates()
+        let file = manager.store.checkpointURL(for: bad.id).deletingLastPathComponent().appendingPathComponent("task.json")
+        try Data("broken".utf8).write(to: file)
+        model.upload([source], expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
+        try await eventually { manager.activeIDs.isEmpty && model.canTransfer }
+        XCTAssertEqual(model.transferItems.first?.state, .completed)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("remote/b.txt")), Data([2]))
+        XCTAssertEqual(try Data(contentsOf: file), Data("broken".utf8))
+        XCTAssertEqual(manager.issues[bad.id]?.path, file.path)
+        XCTAssertTrue(manager.records.isEmpty)
+        XCTAssertNil(manager.error)
     }
 
     @MainActor
@@ -154,7 +178,10 @@ final class TransferRecoveryIntegrationTests: XCTestCase {
         model.connect(profile: session.profile, controlPath: try XCTUnwrap(session.controlPath), initialDirectory: root.appendingPathComponent("remote").path)
         try await eventually { model.canTransfer }
         let taskURL = manager.store.checkpointURL(for: record.id).deletingLastPathComponent().appendingPathComponent("task.json")
-        try Data("broken".utf8).write(to: taskURL)
+        // 链接不能确认记录身份，仍须在创建传输通道前阻断整个登记。
+        let target = root.appendingPathComponent("descriptor")
+        try FileManager.default.moveItem(at: taskURL, to: target)
+        try FileManager.default.createSymbolicLink(at: taskURL, withDestinationURL: target)
         model.upload([source], expectedPath: model.path, connectionID: model.connectionID, revision: model.locationRevision)
         try await eventually { manager.activeIDs.isEmpty && model.canTransfer && model.error != nil }
         XCTAssertTrue(model.transferItems.isEmpty)

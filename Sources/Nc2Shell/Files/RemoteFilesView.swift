@@ -55,7 +55,7 @@ struct RemoteFilesView: View {
     }
     private var canRefreshDirectory: Bool { model.isConnected && !model.isLoading && !model.isManagingFiles }
     private var canToggleBookmark: Bool {
-        model.isConnected && model.locationValidated && !model.isLoading && bookmarks.readError == nil
+        model.isConnected && model.locationValidated && !model.isLoading && !bookmarks.isSaving && bookmarks.readError == nil
     }
 
     private var enqueueBlockedReason: String? {
@@ -197,8 +197,15 @@ struct RemoteFilesView: View {
         let title = bookmarked ? "取消收藏当前目录" : "收藏当前目录"
         return Button {
             guard canToggleBookmark else { return }
-            do { try bookmarks.toggle(model.path, profile: session.profile); bookmarkError = nil }
-            catch { bookmarkError = error.localizedDescription }
+            let path = model.path, profile = session.profile, connection = model.connectionID
+            Task {
+                do {
+                    try await bookmarks.toggle(path, profile: profile)
+                    if model.connectionID == connection { bookmarkError = nil }
+                } catch {
+                    if model.connectionID == connection { bookmarkError = error.localizedDescription }
+                }
+            }
         } label: {
             Image(systemName: bookmarked ? "star.fill" : "star").font(.system(size: 15))
         }

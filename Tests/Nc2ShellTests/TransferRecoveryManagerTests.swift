@@ -146,27 +146,127 @@ final class TransferRecoveryManagerTests: XCTestCase {
     }
 
     @MainActor
-    func testStartupReadErrorStopsNewRegistrationsUntilTheCatalogCanBeVerified() async throws {
+    func testUnreadableCatalogStillStopsRegistration() async throws {
         let (root, store, _, record) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
+        let original = Data("not a directory".utf8)
+        try original.write(to: store.directoryURL)
+        let manager = TransferRecoveryManager(store: store)
+        await assertRejected { try await manager.register(record).ready() }
+        XCTAssertNotNil(manager.error)
+        XCTAssertTrue(manager.activeIDs.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: store.directoryURL), original)
+    }
+
+    @MainActor
+    func testBadTaskAtStartupDoesNotHideOrBlockUnrelatedRecords() async throws {
+        let (root, store, profile, record) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
         try store.save(record)
+        let healthy = RecoverableTransfer(account: record.account, name: "healthy", direction: .download, roots: record.roots)
+        try store.save(healthy)
         let invalid = store.checkpointURL(for: record.id).deletingLastPathComponent().appendingPathComponent("task.json")
         let original = try Data(contentsOf: invalid)
         try Data("broken".utf8).write(to: invalid)
         let manager = TransferRecoveryManager(store: store)
+        await manager.waitForUpdates()
+        XCTAssertNil(manager.error)
+        XCTAssertEqual(manager.pendingRecords, [healthy])
+        XCTAssertEqual(manager.issues[record.id]?.path, invalid.path)
+        XCTAssertThrowsError(try store.load(), "Core 的公开入口仍应严格报错")
+        let resume = try manager.acquire(healthy.id, profile: profile)
+        try await resume.ready()
+        await manager.finish(resume, completed: false)
         let next = RecoverableTransfer(account: record.account, name: "next", direction: record.direction, roots: record.roots)
-        await assertRejected { try await manager.register(next).ready() }
-        XCTAssertNotNil(manager.error)
+        let ticket = try manager.register(next)
+        try await ticket.ready()
+        await manager.finish(ticket, completed: false)
         XCTAssertTrue(manager.activeIDs.isEmpty)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: store.checkpointURL(for: next.id).path))
+        XCTAssertEqual(try Data(contentsOf: invalid), Data("broken".utf8))
+        XCTAssertFalse(try store.orphanedMetadata().contains { $0.id == record.id })
         try original.write(to: invalid)
         manager.refresh()
         await manager.waitForUpdates()
         XCTAssertNil(manager.error)
+        XCTAssertEqual(manager.pendingRecords, [record, healthy, next])
+        XCTAssertTrue(manager.issues.isEmpty)
+    }
+
+    @MainActor
+    func testNewDamageDuringTransferDoesNotBlockRegistrationOrCompletion() async throws {
+        let (root, store, _, record) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try store.save(record)
+        let manager = TransferRecoveryManager(store: store)
+        let active = RecoverableTransfer(account: record.account, name: "active", direction: .download, roots: record.roots)
+        let running = try manager.register(active)
+        try await running.ready()
+        let file = store.checkpointURL(for: record.id).deletingLastPathComponent().appendingPathComponent("task.json")
+        // 损坏描述内的 ID 恰好等于正常任务，必须按目录 ID 隔离。
+        let mismatch = try JSONEncoder().encode(active)
+        try mismatch.write(to: file, options: .atomic)
+        let next = RecoverableTransfer(account: record.account, name: "next", direction: .upload, roots: record.roots)
         let ticket = try manager.register(next)
-        try await ticket.ready()
+        do { try await ticket.ready() } catch { XCTFail("其他任务不应受损坏记录影响") }
+        await manager.finish(running, completed: true)
         await manager.finish(ticket, completed: false)
-        XCTAssertEqual(manager.pendingRecords, [record, next])
+        XCTAssertNil(try store.load(id: active.id))
+        XCTAssertEqual(try Data(contentsOf: file), mismatch)
+        XCTAssertEqual(manager.pendingRecords, [next])
+        XCTAssertEqual(Set(manager.issues.keys), [record.id])
+        XCTAssertTrue(manager.issues[record.id]?.reason.contains("不匹配") == true)
+        XCTAssertNil(manager.error)
+        XCTAssertTrue(manager.activeIDs.isEmpty)
+    }
+
+    @MainActor
+    func testDescriptorDamagedAfterClaimIsIsolatedOnCheckpointReadOrCompletion() async throws {
+        for completing in [false, true] {
+            let (root, store, profile, record) = try fixture()
+            defer { try? FileManager.default.removeItem(at: root) }
+            try store.save(record)
+            let manager = TransferRecoveryManager(store: store)
+            await manager.waitForUpdates()
+            let ticket = try manager.acquire(record.id, profile: profile)
+            try await ticket.ready()
+            let file = store.checkpointURL(for: record.id).deletingLastPathComponent().appendingPathComponent("task.json")
+            try Data("broken".utf8).write(to: file)
+            if !completing { await assertRejected { _ = try await manager.checkpoint(ticket) } }
+            await manager.finish(ticket, completed: completing)
+            await manager.waitForUpdates()
+            XCTAssertEqual(manager.issues[record.id]?.path, file.path)
+            XCTAssertTrue(manager.records.isEmpty)
+            XCTAssertTrue(manager.activeIDs.isEmpty)
+            XCTAssertNil(manager.error)
+            XCTAssertEqual(try Data(contentsOf: file), Data("broken".utf8))
+        }
+    }
+
+    @MainActor
+    func testLinkReplacingInvalidRecordBlocksFurtherRegistration() async throws {
+        for symbolic in [true, false] {
+            let (root, store, _, record) = try fixture()
+            defer { try? FileManager.default.removeItem(at: root) }
+            try store.save(record)
+            let file = store.checkpointURL(for: record.id).deletingLastPathComponent().appendingPathComponent("task.json")
+            let bad = RecoverableTransfer(id: record.id, account: record.account, name: "bad", direction: .download, roots: [])
+            try JSONEncoder().encode(bad).write(to: file)
+            let manager = TransferRecoveryManager(store: store)
+            await manager.waitForUpdates()
+            XCTAssertNotNil(manager.issues[record.id])
+            let target = root.appendingPathComponent("target")
+            try FileManager.default.moveItem(at: file, to: target)
+            if symbolic { try FileManager.default.createSymbolicLink(at: file, withDestinationURL: target) }
+            else { try FileManager.default.linkItem(at: target, to: file) }
+            let next = RecoverableTransfer(account: record.account, name: "next", direction: .upload, roots: record.roots)
+            await assertRejected { try await manager.register(next).ready() }
+            XCTAssertNotNil(manager.error)
+            XCTAssertNil(try store.load(id: next.id))
+            XCTAssertTrue(manager.activeIDs.isEmpty)
+            manager.refresh()
+            await manager.waitForUpdates()
+            XCTAssertNotNil(manager.error)
+        }
     }
 
     @MainActor
@@ -242,7 +342,8 @@ final class TransferRecoveryManagerTests: XCTestCase {
         try Data("broken".utf8).write(to: url)
         let manager = TransferRecoveryManager(store: store)
         await manager.waitForUpdates()
-        XCTAssertNotNil(manager.error)
+        XCTAssertNil(manager.error)
+        XCTAssertEqual(manager.issues[record.id]?.path, url.path)
         await assertRejected { try await manager.acquire(record.id, profile: profile).ready() }
         await assertRejected { try await manager.register(record).ready() }
         XCTAssertEqual(try String(contentsOf: url), "broken")

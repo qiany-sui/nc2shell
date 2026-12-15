@@ -14,7 +14,7 @@ final class TransferPresentationIntegrationTests: XCTestCase {
             TerminalSession(profile: profile, environment: environment, argumentBuilder: fixture.arguments)
         }
         let presentation = TransferQueuePresentation(model: app)
-        let session = app.connect(.init(name: "UI", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key))
+        let session = try XCTUnwrap(app.connect(.init(name: "UI", host: "127.0.0.1", port: fixture.port, username: "key-test", identityFile: fixture.key)))
         defer { session.disconnect() }
         let files = session.files
         try await eventually { files.canTransfer }

@@ -102,7 +102,7 @@ final class RemoteFilesModel: ObservableObject {
         guard canEnqueue else { directory.error = "当前正在读取目录或准备其他操作，请完成后重试。"; return }
         guard canDownload(selected) else { directory.error = "请选择当前目录中的普通文件或文件夹，不支持符号链接或特殊文件。"; return }
         scheduler.submit(name: "下载 \(selected.count) 项", direction: .download,
-                         roots: selected.map { .init(localPath: target.appendingPathComponent($0.name).path, remotePath: RemoteFile.join(expectedPath, $0.name)) })
+                         roots: selected.map { .init(localPath: target.appendingPathComponent($0.name, isDirectory: false).path, remotePath: RemoteFile.join(expectedPath, $0.name)) })
     }
 
     func download(_ file: RemoteFile, to url: URL, expectedPath: String, connectionID: UUID, revision: UUID,

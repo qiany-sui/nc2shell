@@ -14,11 +14,15 @@ final class TransferScheduler: ObservableObject {
     private var active: [UUID: TransferJob] = [:]
     private var lastBytes: UInt64 = 0
 
-    var isRunning: Bool { !active.isEmpty }
+    private var starting: TransferJob? {
+        guard let first = waiting.first, first.item.isEstimating else { return nil }
+        return first
+    }
+    var isRunning: Bool { !active.isEmpty || starting != nil }
     var isIdle: Bool { active.isEmpty && waiting.isEmpty }
-    var soleActiveID: UUID? { active.count == 1 ? active.keys.first : nil }
+    var soleActiveID: UUID? { active.isEmpty ? starting?.item.id : (active.count == 1 ? active.keys.first : nil) }
     var transferredBytes: UInt64 {
-        active.isEmpty ? lastBytes : active.values.reduce(0) { $0.addingProgress($1.item.bytes) }
+        isRunning ? active.values.reduce(0) { $0.addingProgress($1.item.bytes) } : lastBytes
     }
 
     init(directory: RemoteBrowserModel, environment: SessionEnvironment) {
@@ -57,31 +61,70 @@ final class TransferScheduler: ObservableObject {
         }
         do {
             if let record = recovery.records.first(where: { $0.id == id }), record.requiresDestinationConfirmation {
-                guard record.roots.count == 1, let confirmedDestination,
-                      confirmedDestination.standardizedFileURL.resolvingSymlinksInPath() ==
-                        URL(fileURLWithPath: record.roots[0].localPath).standardizedFileURL.resolvingSymlinksInPath() else {
+                guard record.roots.count == 1, confirmedDestination != nil else {
                     throw ProfileError("Finder 断点与原下载位置绑定，请重新确认原目标后续传；更换目标请重新下载。")
                 }
             }
             // 先同步核对面板选择。登记时捕获同一条记录，开始统计和写入之前再逐次比对磁盘。
             let ticket = try recovery.acquire(id, profile: profile)
-            enqueue(TransferRequest(ticket: ticket, completion: { _ in }))
+            enqueue(TransferRequest(ticket: ticket, completion: { _ in }),
+                    confirmedDestination: ticket.record.requiresDestinationConfirmation ? confirmedDestination : nil)
         } catch { directory.error = error.localizedDescription }
     }
 
-    func enqueue(_ request: TransferRequest, batch: RemoteDownloadBatch? = nil) {
+    func enqueue(_ request: TransferRequest, batch: RemoteDownloadBatch? = nil, confirmedDestination: URL? = nil) {
         do {
             guard directory.isConnected, batch == nil || directory.connectionID == batch?.connectionID,
                   recovery.owns(request.ticket) else { throw ProfileError("连接已变化或恢复任务的执行占用已失效。") }
-            let job = try TransferJob(request: request, directory: directory, batch: batch)
+            let job = TransferJob(request: request, directory: directory, batch: batch)
+            let record = request.ticket.record
             directory.error = nil
+            if isIdle, reservations.isIdle, !directory.isManagingFiles {
+                job.item.state = .running
+                job.item.isEstimating = true
+                directory.message = "正在准备传输路径…"
+            }
+            reservations.beginPreparing(job.item.id)
             waiting.append(job)
             transferItems.append(job.item)
-            startNext()
+            TransferPaths.queue.async {
+                let result = Result { try TransferPaths(record: record, confirmedDestination: confirmedDestination) }
+                DispatchQueue.main.async { self.prepared(job, result: result) }
+            }
         } catch {
             if batch == nil || directory.connectionID == batch?.connectionID { directory.error = error.localizedDescription }
             Task { await request.finish(error) }
         }
+    }
+
+    private func prepared(_ job: TransferJob, result: Result<TransferPaths, Error>) {
+        func stop(_ error: Error) {
+            Task {
+                await job.request.finish(error) {
+                    reservations.endPreparing(job.item.id)
+                }
+            }
+        }
+        if let error = job.stoppedWhilePreparing { stop(error); return }
+        guard let index = waiting.firstIndex(where: { $0 === job }) else {
+            stop(ProfileError("任务已不在当前队列中。"))
+            return
+        }
+        do {
+            guard directory.connectionID == job.item.connectionID else { throw ProfileError("连接已变化，请重新添加任务。") }
+            job.paths = try result.get()
+            reservations.endPreparing(job.item.id)
+        } catch {
+            waiting.remove(at: index)
+            if directory.connectionID == job.item.connectionID {
+                directory.error = error.localizedDescription
+                if job.item.isEstimating { directory.message = nil }
+            }
+            transferItems.removeAll { $0.id == job.item.id }
+            finishItem(job, error: error)
+            stop(error)
+        }
+        startNext()
     }
 
     func disconnect() {
@@ -95,33 +138,31 @@ final class TransferScheduler: ObservableObject {
 
     private func startNext() {
         while let makeClient = directory.makeClient, !directory.isManagingFiles,
-              active.count < settings.preferences.maxConcurrentTransfers, let job = waiting.first {
+              active.count < settings.preferences.maxConcurrentTransfers, let job = waiting.first, let paths = job.paths {
             let item = job.item, id = item.id
-            guard item.state != .paused else { return }
-            do {
-                guard item.connectionID == directory.connectionID else { throw SFTPError.message("连接已变化，请重新添加任务。") }
-                for scope in job.scopes { try scope.revalidate() }
-            } catch {
+            guard item.connectionID == directory.connectionID else {
                 waiting.removeFirst()
-                finishWaiting(job, error: error)
+                finishWaiting(job, error: SFTPError.message("连接已变化，请重新添加任务。"))
                 continue
             }
-            guard reservations.acquire(id: id, scopes: job.scopes) else { return }
+            guard !job.pausedInQueue, reservations.acquire(id: id, scopes: paths.scopes) else { return }
             waiting.removeFirst()
             active[id] = job
-            item.state = .running; item.isEstimating = true; item.resetSpeed()
+            if item.state != .paused { item.state = .running }
+            item.isEstimating = true; item.resetSpeed()
             directory.error = nil
             updateSummary()
-            Task { await run(job, makeClient: makeClient) }
+            Task { await run(job, paths: paths, makeClient: makeClient) }
         }
     }
 
-    private func run(_ job: TransferJob, makeClient: () throws -> SFTPClient) async {
+    private func run(_ job: TransferJob, paths: TransferPaths, makeClient: () throws -> SFTPClient) async {
         let item = job.item, id = item.id
         func requireCurrent() throws {
-            guard active[id] === job, directory.connectionID == item.connectionID else {
+            guard active[id] === job, directory.connectionID == item.connectionID, recovery.owns(job.request.ticket) else {
                 throw SFTPError.message("连接已变化，请确认传输结果后重试。")
             }
+            guard !job.cancelRequested else { throw SFTPError.message("传输已取消。") }
         }
         var failure: Error?
         var detail: String?
@@ -131,20 +172,17 @@ final class TransferScheduler: ObservableObject {
             try await job.request.ticket.ready()
             registered = true
             try requireCurrent()
-            guard !job.cancelRequested else { throw SFTPError.message("传输已取消。") }
-            for scope in job.scopes { try scope.revalidate() }
+            try await paths.revalidate()
+            try requireCurrent()
             let client = try makeClient()
             job.client = client
-            if job.cancelRequested { client.cancel() }
             if item.state == .paused { client.setPaused(true) }
-            let total = try await job.estimate(client)
+            let total = try await job.estimate(client, paths: paths)
             try requireCurrent()
-            for scope in job.scopes { try scope.revalidate() }
+            try await paths.revalidate()
+            try requireCurrent()
             item.finishEstimation(total)
-            let result = try await job.transfer(client) {
-                try requireCurrent()
-                updateSummary()
-            }
+            let result = try await job.transfer(client, paths: paths, requireCurrent: requireCurrent, onPosition: updateSummary)
             try requireCurrent()
             item.record(result.bytes)
             detail = job.successMessage(result)
@@ -180,9 +218,11 @@ final class TransferScheduler: ObservableObject {
     }
 
     private func finishWaiting(_ job: TransferJob, error: Error) {
-        // 没有启动过写入的排队项立即退出可见队列；登记完成、释放占用后才回复 Finder。
+        // 立即更新队列反馈。路径检查和登记都完成后，才归还领取权并回复 Finder。
+        if job.item.isEstimating, directory.connectionID == job.item.connectionID { directory.message = nil }
         finishItem(job, error: error)
-        Task { await job.request.finish(error) }
+        if job.paths == nil { job.stoppedWhilePreparing = error }
+        else { Task { await job.request.finish(error) } }
     }
 
     private func finishItem(_ job: TransferJob, error: Error?, detail: String? = nil) {
@@ -198,13 +238,18 @@ final class TransferScheduler: ObservableObject {
     func pause(_ id: UUID) {
         guard let job = active[id] ?? waiting.first(where: { $0.item.id == id }),
               job.item.state == .running || job.item.state == .queued else { return }
+        // 已轮到准备的任务暂停时仍占一个并发位置，真正排队中的暂停项不能提前创建通道。
+        if let index = waiting.firstIndex(where: { $0 === job }) {
+            job.pausedInQueue = job.paths != nil || active.count + index >= settings.preferences.maxConcurrentTransfers
+        }
         job.item.state = .paused; job.item.resetSpeed()
         job.client?.setPaused(true)
     }
 
     func resume(_ id: UUID) {
         guard let job = active[id] ?? waiting.first(where: { $0.item.id == id }), job.item.state == .paused else { return }
-        job.item.state = active[id] != nil ? .running : .queued
+        job.pausedInQueue = false
+        job.item.state = active[id] != nil || job === starting ? .running : .queued
         job.item.resetSpeed()
         if active[id] != nil { job.client?.setPaused(false) }
         else { startNext() }
@@ -222,7 +267,10 @@ final class TransferScheduler: ObservableObject {
         }
     }
 
-    func cancelRunning() { for id in Array(active.keys) { cancel(id) } }
+    func cancelRunning() {
+        if let starting { cancel(starting.item.id) }
+        for id in Array(active.keys) { cancel(id) }
+    }
     func clearCompleted() { transferItems.removeAll { $0.state == .completed } }
     func clearFinished() { transferItems.removeAll { $0.state.isFinished } }
 }
