@@ -12,16 +12,11 @@ struct TransferStagingError: LocalizedError {
 }
 
 struct TransferInstaller {
-    enum Previous {
-        case snapshot(TransferCheckpoint.Snapshot)
-        case entry(RemoteFile)
-    }
-
     let storage: TransferStorage
     let remote: Bool
 
-    func install(_ staging: String, as target: String, backup: String, replacing previous: Previous?,
-                 verifyInstalled: () throws -> Void = {}, didRestore: () throws -> Void = {}) throws {
+    func install(_ staging: String, as target: String, backup: String, replacing previous: TransferCheckpoint.Snapshot?,
+                 verifyInstalled: () throws -> Void, didRestore: () throws -> Void = {}) throws {
         var backupAttempted = false, installed = false
         do {
             if previous != nil {
@@ -34,7 +29,7 @@ struct TransferInstaller {
             installed = true
             try verifyInstalled()
             if let previous {
-                try verifyBackup(backup, previous: previous)
+                try storage.requireSnapshot(previous, at: backup, remote: remote, content: true)
                 if remote { try storage.remoteFS.deleteTree(backup, depth: 0) }
                 else { try FileManager.default.removeItem(atPath: backup) }
             }
@@ -44,7 +39,7 @@ struct TransferInstaller {
                 do {
                     try storage.transport.checkCancellation()
                     if try storage.metadata(target, remote: remote) == nil {
-                        try verifyBackup(backup, previous: previous)
+                        try storage.requireSnapshot(previous, at: backup, remote: remote, content: true)
                         try storage.move(backup, to: target, remote: remote)
                         restored = true
                         try didRestore()
@@ -55,22 +50,7 @@ struct TransferInstaller {
                 }
             }
             let state = restored ? "已恢复原目标。" : "安装结果需要检查确认。"
-            let paths: String
-            if case .entry = previous { paths = "\n目标：\(target)\n备份：\(backup)" }
-            else { paths = "" }
-            throw SFTPError.message("\(error.localizedDescription)\n\(state)\(paths)")
-        }
-    }
-
-    private func verifyBackup(_ path: String, previous: Previous) throws {
-        switch previous {
-        case .snapshot(let expected):
-            try storage.requireSnapshot(expected, at: path, remote: remote, content: true)
-        case .entry(let entry):
-            let current = try storage.remoteFS.stat(path)
-            guard storage.remoteFS.matchesSelectedAttributes(entry, current: current) else {
-                throw SFTPError.message("备份目标已变化，已停止处理：\(path)")
-            }
+            throw SFTPError.message("\(error.localizedDescription)\n\(state)")
         }
     }
 }

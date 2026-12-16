@@ -222,7 +222,8 @@ extension TransferCheckpoint {
             guard head.sequence < Int.max - 1, try CheckpointFile.read(fileURL)?.0 == original else { throw Self.invalid }
             var compact = extraBytes || head.length > max(256 * 1024, snapshotSize * 2)
             var encoded = try encode(change, snapshot: snapshot, encoder: encoder, compact: compact)
-            if !compact, head.length + encoded.manifest.count > CheckpointFile.limit {
+            // 追加完成到发布清单之间仍可能中断，此时必须能按旧清单重新打开整个日志。
+            if !compact, head.length + max(original?.count ?? 0, encoded.manifest.count) > CheckpointFile.limit {
                 self = previous
                 compact = true
                 encoded = try encode(change, snapshot: snapshot, encoder: encoder, compact: true)

@@ -74,6 +74,33 @@ final class TransferRecoveryStoreTests: XCTestCase {
         }
     }
 
+    func testRepeatedRootPairIsRejectedBeforeCreatingRecoveryFiles() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TransferRecoveryStore(directoryURL: root)
+        let original = transfer()
+        let entry = original.roots[0]
+        for direction in [RecoverableTransfer.Direction.upload, .download] {
+            let duplicate = RecoverableTransfer(account: original.account, name: "重复", direction: direction,
+                roots: [entry, .init(localPath: entry.localPath, remotePath: entry.remotePath, allowRootRename: false)])
+            XCTAssertThrowsError(try store.register(duplicate))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        }
+        let different = RecoverableTransfer(account: original.account, name: "不同目标", direction: .download,
+            roots: [entry, .init(localPath: entry.localPath + "-2", remotePath: entry.remotePath)])
+        try store.register(different)
+        XCTAssertEqual(try store.load(), [different])
+        let legacy = RecoverableTransfer(id: different.id, account: original.account, name: "旧批次", direction: .download,
+                                         roots: [entry, entry])
+        let file = taskURL(different.id, in: root)
+        try JSONEncoder().encode(legacy).write(to: file, options: .atomic)
+        XCTAssertEqual(try store.load(), [legacy])
+        let checkpoint = try store.checkpoint(for: legacy)
+        XCTAssertThrowsError(try checkpoint.bindRoots(for: legacy, localPaths: [entry.localPath, entry.localPath]))
+        try store.remove(legacy.id)
+        XCTAssertTrue(try store.load().isEmpty)
+    }
+
     func testInvalidAccountAndEmptyRootsAreRejected() throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

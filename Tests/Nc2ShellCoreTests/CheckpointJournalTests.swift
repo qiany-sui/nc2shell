@@ -134,6 +134,43 @@ final class CheckpointJournalTests: XCTestCase {
         }
     }
 
+    func testAppendNearLimitCannotMakePreviousManifestUnreadable() throws {
+        let (store, task) = try fixture()
+        let checkpoint = try store.checkpoint(for: task)
+        let first = "/" + String(repeating: "a", count: 640)
+        try checkpoint.begin()
+        try checkpoint.bindRoot(source: first, requested: "/a", upload: true, resolvedSource: first, resolvedTarget: "/a")
+        checkpoint.end()
+        let file = checkpoint.fileURL
+        var head = try JSONDecoder().decode(TransferCheckpoint.Journal.Manifest.self, from: Data(contentsOf: file))
+        let log = TransferCheckpoint.Journal.logURL(for: file, generation: head.generation)
+        // 用合法 JSON 空白扩大初始快照。旧清单内含尾记录，新清单较小，追加后两者的预算不同。
+        do {
+            var bytes = Data(repeating: 32, count: CheckpointFile.limit - 4_600 - head.length)
+            bytes.append(try Data(contentsOf: log))
+            head.length = bytes.count
+            var digest = SHA256()
+            digest.update(data: bytes)
+            digest.update(data: Data("\(head.length):".utf8))
+            digest.update(data: head.tail)
+            head.digest = Data(digest.finalize())
+            try bytes.write(to: log)
+            try JSONEncoder().encode(head).write(to: file, options: .atomic)
+        }
+        let before = try Data(contentsOf: file)
+        let current = try store.checkpoint(for: task)
+        try current.begin(); defer { current.end() }
+        let next = "/" + String(repeating: "b", count: 1_200)
+        try current.bindRoot(source: next, requested: "/b", upload: true, resolvedSource: next, resolvedTarget: "/b")
+        // 同代追加时还原发布前的清单，检验中断后的可读性；换代则旧日志未被追加。
+        if try manifest(file)["generation"] as? String == head.generation.uuidString {
+            try before.write(to: file, options: .atomic)
+            XCTAssertNoThrow(try store.checkpoint(for: task))
+            XCTFail("新日志若超过旧清单的预算，发布前就应该换代")
+        }
+        XCTAssertNoThrow(try store.checkpoint(for: task))
+    }
+
     func testUncommittedTailIsNotAppliedOrDeletedOnNextCommit() throws {
         let (store, task, cp, log) = try populated()
         let oldGeneration = try XCTUnwrap(manifest(cp.fileURL)["generation"] as? String)

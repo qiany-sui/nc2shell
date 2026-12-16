@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 /// 不删除锁文件，避免另一进程仍锁着旧 inode 时出现两把不同的锁。
-package final class StorageFileLock {
+package final class StorageFileLock: Sendable {
     private let descriptor: Int32
 
     package init(_ url: URL, protecting name: String, shared: Bool = false) throws {
@@ -18,6 +18,14 @@ package final class StorageFileLock {
             throw ProfileError("\(name)正在使用，或锁文件身份异常，请稍后重试：\(url.path)")
         }
         descriptor = fd
+    }
+
+    func requireIdentity(at url: URL) throws {
+        var opened = Darwin.stat(), named = Darwin.stat()
+        guard fstat(descriptor, &opened) == 0, opened.st_nlink == 1, opened.st_size == 0,
+              lstat(url.path, &named) == 0, named.st_dev == opened.st_dev, named.st_ino == opened.st_ino else {
+            throw ProfileError("锁文件已变化，请停止操作并重新核对：\(url.path)")
+        }
     }
 
     deinit { _ = flock(descriptor, LOCK_UN); _ = Darwin.close(descriptor) }

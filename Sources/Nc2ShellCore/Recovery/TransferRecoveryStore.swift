@@ -113,6 +113,16 @@ public struct RecoverableTransfer: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
+    func requireDistinctRoots(localPaths: [String]? = nil) throws {
+        // 与检查点和清理的根键保持一致。改名选项不能让同一对路径变成两份任务。
+        var pairs = Set<[String]>()
+        for (index, root) in roots.enumerated() {
+            guard pairs.insert([localPaths?[index] ?? root.localPath, root.remotePath]).inserted else {
+                throw ProfileError("续传任务包含重复或无法区分的来源和目标路径。")
+            }
+        }
+    }
+
     func validateCheckpointPresence(_ present: Bool) throws {
         guard !present else { return }
         if cleanupStartedAt != nil {
@@ -215,14 +225,15 @@ public struct TransferRecoveryStore: Sendable {
 
     // 只合并目录核验和排序，每笔登记仍持自己的锁，先写空检查点再发布描述。
     package func register(_ additions: [RecoverableTransfer], records: inout [RecoverableTransfer],
-                          verified: inout [UUID: Descriptor], issues: inout [UUID: RecordIssue]) throws -> [UUID: Error] {
+                          verified: inout [UUID: Descriptor], issues: inout [UUID: RecordIssue],
+                          locks: inout [UUID: StorageFileLock]) throws -> [UUID: Error] {
         verified = try verify(records, reusing: verified, issues: &issues)
         if !issues.isEmpty { records.removeAll { issues[$0.id] != nil } }
         var failures: [UUID: Error] = [:]
         for record in additions {
             do {
                 if let issue = issues[record.id] { throw issue }
-                try register(record)
+                locks[record.id] = try save(record, creating: true)
                 records.append(record)
             } catch {
                 guard additions.count > 1 else { throw error }
@@ -306,11 +317,14 @@ public struct TransferRecoveryStore: Sendable {
         try save(task, creating: true)
     }
 
-    private func save(_ task: RecoverableTransfer, creating: Bool) throws {
+    @discardableResult
+    private func save(_ task: RecoverableTransfer, creating: Bool) throws -> StorageFileLock {
         try task.validate()
+        try task.requireDistinctRoots()
         let folder = try taskDirectory(task.id, expected: task)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try withMetadataLock(task.id) { locked in
+        let lock = try lockTask(task.id)
+        try withMetadataLock(task.id, held: lock) { locked in
             guard locked.path == folder.path else { throw ProfileError("登记期间任务目录已变化。") }
             if let previous = try readTask(task.id) {
                 guard !creating else { throw ProfileError("此任务已登记，请通过原恢复记录继续。") }
@@ -327,6 +341,7 @@ public struct TransferRecoveryStore: Sendable {
             }
             try writeTask(task, in: folder)
         }
+        return lock
     }
 
     public func requireCheckpoint(for task: RecoverableTransfer) throws {
@@ -363,10 +378,10 @@ public struct TransferRecoveryStore: Sendable {
         return saved
     }
 
-    package func remove(_ id: UUID, expected: RecoverableTransfer?) throws {
+    package func remove(_ id: UUID, expected: RecoverableTransfer?, held: StorageFileLock? = nil) throws {
         guard try exists(directoryURL, as: .typeDirectory),
               try exists(taskDirectory(id), as: .typeDirectory) else { return }
-        try withMetadataLock(id) { folder in
+        try withMetadataLock(id, held: held) { folder in
             let file = folder.appendingPathComponent("task.json", isDirectory: false)
             guard try exists(file, as: .typeRegular) else { return }
             if let expected { _ = try checkedTask(id, expected: expected) }
@@ -379,8 +394,8 @@ public struct TransferRecoveryStore: Sendable {
         _ = try markCleanupStarted(id, expected: nil)
     }
 
-    package func markCleanupStarted(_ id: UUID, expected: RecoverableTransfer?) throws -> RecoverableTransfer {
-        try withMetadataLock(id) { folder in
+    package func markCleanupStarted(_ id: UUID, expected: RecoverableTransfer?, held: StorageFileLock? = nil) throws -> RecoverableTransfer {
+        try withMetadataLock(id, held: held) { folder in
             var task = try checkedTask(id, expected: expected)
             if task.cleanupStartedAt == nil { task.cleanupStartedAt = Date(); try writeTask(task, in: folder) }
             return task
@@ -397,8 +412,8 @@ public struct TransferRecoveryStore: Sendable {
         package var errorDescription: String? { "半成品已清理，任务记录已移除，但本机检查点未能移除。\n\(reason)" }
     }
 
-    package func removeCompletedCleanup(_ id: UUID, expected: RecoverableTransfer?, completed: TransferCheckpoint?) throws {
-        try withMetadataLock(id) { folder in
+    package func removeCompletedCleanup(_ id: UUID, expected: RecoverableTransfer?, completed: TransferCheckpoint?, held: StorageFileLock? = nil) throws {
+        try withMetadataLock(id, held: held) { folder in
             let task = try checkedTask(id, expected: expected)
             guard task.cleanupStartedAt != nil else { throw ProfileError("任务尚未明确放弃续传。") }
             let file = folder.appendingPathComponent("checkpoint.json", isDirectory: false).standardizedFileURL
@@ -482,14 +497,27 @@ public struct TransferRecoveryStore: Sendable {
         }
     }
 
-    private func withMetadataLock<T>(_ id: UUID, _ operation: (URL) throws -> T) throws -> T {
+    package func lockTask(_ id: UUID) throws -> StorageFileLock {
         let folder = try taskDirectory(id)
         guard try exists(folder, as: .typeDirectory) else {
             throw ProfileError("恢复资料目录已不存在。")
         }
         let lock = try StorageFileLock(folder.appendingPathComponent("metadata.lock", isDirectory: false), protecting: "恢复资料")
+        guard try taskDirectory(id).path == folder.path else { throw ProfileError("任务目录已变化。") }
+        return lock
+    }
+
+    package func requireClaim(_ lock: StorageFileLock, for task: RecoverableTransfer) throws {
+        try withMetadataLock(task.id, held: lock) { _ in
+            _ = try checkedTask(task.id, expected: task)
+        }
+    }
+
+    private func withMetadataLock<T>(_ id: UUID, held: StorageFileLock? = nil, _ operation: (URL) throws -> T) throws -> T {
+        let lock = try held ?? lockTask(id)
         return try withExtendedLifetime(lock) {
-            guard try taskDirectory(id).path == folder.path else { throw ProfileError("任务目录已变化。") }
+            let folder = try taskDirectory(id)
+            try lock.requireIdentity(at: folder.appendingPathComponent("metadata.lock", isDirectory: false))
             return try operation(folder)
         }
     }

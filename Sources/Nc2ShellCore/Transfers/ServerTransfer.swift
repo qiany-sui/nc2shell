@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 extension TransferEngine {
     func relocate(_ file: RemoteFile, from directory: String, toDirectory: String, copying: Bool,
@@ -66,8 +67,12 @@ extension TransferEngine {
         let item = try remoteFS.stat(source)
         try remoteFS.requireTransferable(item, at: source)
         var target = requested, existing = try remoteFS.remoteItem(target)
+        var previous: Snapshot?
         if let destination = existing {
             try remoteFS.requireTransferable(destination, at: target)
+            // 必须能发现等待选择期间的子项改写。旧内容不可读时仍允许跳过、合并或保留两份。
+            let evidence = Result { try storage.snapshot(target, remote: true, content: true, depth: depth, includePermissions: true) }
+            try transport.checkCancellation()
             let choice = try TransferConflictPolicy(transport: transport).resolve(TransferConflict(sourcePath: source, destinationPath: target,
                                                       sourceIsDirectory: item.kind == .directory, destinationIsDirectory: destination.kind == .directory,
                                                       canKeepBoth: true, sourceSize: item.conflictSize,
@@ -99,15 +104,29 @@ extension TransferEngine {
                 let names = CopyName(item.name, directory: item.kind == .directory)
                 target = try names.available(in: parent) { try remoteFS.remoteItem($0) != nil }
                 existing = nil
+            } else {
+                guard let snapshot = try evidence.get() else { throw SFTPError.message("原目标已变化，请刷新后重试。") }
+                previous = snapshot
             }
+        }
+        func revalidate() throws {
+            if let previous { try storage.requireSnapshot(previous, at: target, remote: true, content: true) }
+            try validateLocation(); try remoteFS.requireDirectory(parent); try remoteFS.requireDirectory(sourceParent)
+            try remoteFS.requireRemoteSnapshot(item, at: source); try remoteFS.requireRemoteSnapshot(existing, at: target)
         }
         if copying {
             let temporary = RemoteFile.join(parent, ".nc2shell-copy-\(UUID().uuidString)")
             do {
-                try copyRemoteTree(source, temporary, depth: depth, total: &bytes, progress: progress)
-                try validateLocation(); try remoteFS.requireDirectory(parent); try remoteFS.requireDirectory(sourceParent)
-                try remoteFS.requireRemoteSnapshot(item, at: source); try remoteFS.requireRemoteSnapshot(existing, at: target)
-                if let existing { try replaceRemote(temporary, target, previous: existing) }
+                let copied = try copyRemoteTree(source, temporary, depth: depth, total: &bytes, progress: progress, verify: previous != nil)
+                try revalidate()
+                if let previous {
+                    try replaceRemote(temporary, target, previous: previous) {
+                        guard let installed = try storage.snapshot(target, remote: true, content: true, depth: depth) else {
+                            throw SFTPError.message("复制目标已变化。")
+                        }
+                        _ = try Execution.remoteResult(copied, installed: installed, verifyContent: true)
+                    }
+                }
                 else { try remoteFS.renamePath(temporary, to: target) }
             } catch {
                 throw SFTPError.message("\(error.localizedDescription)\n未完成内容可能保留在：\(temporary)")
@@ -116,25 +135,35 @@ extension TransferEngine {
             let movedBytes = try inspectRemoteTree(source, depth: depth)
             let (total, overflow) = bytes.addingReportingOverflow(movedBytes)
             guard !overflow else { throw SFTPError.message("远程目录大小超出可用范围。") }
-            try validateLocation(); try remoteFS.requireDirectory(parent); try remoteFS.requireDirectory(sourceParent)
-            try remoteFS.requireRemoteSnapshot(item, at: source); try remoteFS.requireRemoteSnapshot(existing, at: target)
-            if let existing { try replaceRemote(source, target, previous: existing) }
+            try revalidate()
+            if let previous {
+                guard let moved = try storage.snapshot(source, remote: true, content: false, depth: depth, includePermissions: true) else {
+                    throw SFTPError.message("移动来源已变化。")
+                }
+                try replaceRemote(source, target, previous: previous) {
+                    try storage.requireSnapshot(moved, at: target, remote: true, content: false)
+                }
+            }
             else { try remoteFS.renamePath(source, to: target) }
             bytes = total; progress(bytes)
         }
     }
 
-    private func copyRemoteTree(_ source: String, _ target: String, depth: Int, total: inout UInt64, progress: Progress) throws {
+    private func copyRemoteTree(_ source: String, _ target: String, depth: Int, total: inout UInt64, progress: Progress, verify: Bool) throws -> Snapshot {
         guard depth < 64 else { throw SFTPError.message("文件夹嵌套超过 64 层。") }
         try remoteFS.requireDirectory((source as NSString).deletingLastPathComponent)
         try remoteFS.requireDirectory((target as NSString).deletingLastPathComponent)
         let item = try remoteFS.stat(source)
         try remoteFS.requireTransferable(item, at: source)
+        var result = Snapshot(directory: item.kind == .directory)
         if item.kind == .directory {
             try remoteFS.requireDirectory(source)
             try remoteFS.makeDirectory(target)
+            if verify { result.children = [:] }
             for child in try remoteFS.readDirectory(source) {
-                try copyRemoteTree(RemoteFile.join(source, child.name), RemoteFile.join(target, child.name), depth: depth + 1, total: &total, progress: progress)
+                let copied = try copyRemoteTree(RemoteFile.join(source, child.name), RemoteFile.join(target, child.name),
+                                                depth: depth + 1, total: &total, progress: progress, verify: verify)
+                result.children?[child.name] = copied
             }
         } else {
             let readHandle = try remoteFS.open(source, writing: false)
@@ -143,7 +172,9 @@ extension TransferEngine {
             var closed = false
             defer { if !closed { try? remoteFS.close(writeHandle) } }
             var pending: [(offset: UInt64, data: Data)] = []
-            try transport.readPayload(readHandle, limit: item.hasSize ? item.size : nil) { offset, data in
+            var hash = SHA256()
+            result.size = try transport.readPayload(readHandle, limit: item.hasSize ? item.size : nil) { offset, data in
+                if verify { hash.update(data: data) }
                 pending.append((offset, data))
                 if pending.count >= min(transport.payloadWindow(.upload), transport.payloadWindow(.download)) {
                     try transport.writePayload(pending, handle: writeHandle) { _, data in total += UInt64(data.count); progress(total) }
@@ -154,16 +185,22 @@ extension TransferEngine {
                 try transport.writePayload(pending, handle: writeHandle) { _, data in total += UInt64(data.count); progress(total) }
             }
             try remoteFS.close(writeHandle); closed = true
+            if verify { result.digest = storage.digest(hash) }
         }
         try remoteFS.requireDirectory((source as NSString).deletingLastPathComponent)
         try remoteFS.requireRemoteSnapshot(item, at: source)
+        return result
     }
 
-    private func replaceRemote(_ temporary: String, _ target: String, previous: RemoteFile) throws {
+    private func replaceRemote(_ temporary: String, _ target: String, previous: Snapshot, verifyInstalled: () throws -> Void) throws {
         let parent = (target as NSString).deletingLastPathComponent
         let backup = RemoteFile.join(parent, ".nc2shell-backup-\(UUID().uuidString)")
-        try TransferInstaller(storage: storage, remote: true).install(temporary, as: target, backup: backup,
-                                                                     replacing: .entry(previous))
+        do {
+            try TransferInstaller(storage: storage, remote: true).install(temporary, as: target, backup: backup,
+                                                                         replacing: previous, verifyInstalled: verifyInstalled)
+        } catch {
+            throw SFTPError.message("\(error.localizedDescription)\n目标：\(target)\n备份：\(backup)")
+        }
     }
 }
 

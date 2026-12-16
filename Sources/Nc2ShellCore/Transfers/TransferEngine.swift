@@ -252,7 +252,7 @@ extension TransferEngine {
             record.phase = .installing; try journal.save(record, key: key)
             try TransferInstaller(storage: storage, remote: upload).install(
                 record.temporary, as: record.target, backup: record.backup,
-                replacing: record.previous.map(TransferInstaller.Previous.snapshot)
+                replacing: record.previous
             ) {
                 // 安装后再次核对，确认新内容前保留旧目标备份。
                 if let staging {
@@ -266,7 +266,7 @@ extension TransferEngine {
                                                                depth: depth, includePermissions: journal.attributes.isEnabled) else {
                         throw SFTPError.message("上传目标在安装后已变化。")
                     }
-                    record.result = try uploadedSnapshot(currentSource, installed: installed, verifyContent: verifyContent)
+                    record.result = try Self.remoteResult(currentSource, installed: installed, verifyContent: verifyContent)
                 }
             } didRestore: {
                 record.phase = .copying
@@ -299,25 +299,25 @@ extension TransferEngine {
             return snapshot
         }
 
-        private func uploadedSnapshot(_ source: Snapshot, installed: Snapshot, verifyContent: Bool) throws -> Snapshot {
-            guard source.directory == installed.directory else { throw SFTPError.message("上传目标类型已变化。") }
+        static func remoteResult(_ source: Snapshot, installed: Snapshot, verifyContent: Bool) throws -> Snapshot {
+            guard source.directory == installed.directory else { throw SFTPError.message("远端目标类型已变化。") }
             var result = installed
             if source.directory {
                 guard let expected = source.children, let actual = installed.children, expected.count == actual.count else {
-                    throw SFTPError.message("上传目标目录成员已变化。")
+                    throw SFTPError.message("远端目标目录成员已变化。")
                 }
                 var children: [String: Snapshot] = [:]
                 for (name, child) in expected {
-                    guard let item = actual[path: name] else { throw SFTPError.message("上传目标目录成员已变化。") }
-                    children[name] = try uploadedSnapshot(child, installed: item, verifyContent: verifyContent)
+                    guard let item = actual[path: name] else { throw SFTPError.message("远端目标目录成员已变化。") }
+                    children[name] = try remoteResult(child, installed: item, verifyContent: verifyContent)
                 }
                 result.children = children
             } else {
                 guard let digest = source.digest, installed.size == nil || source.size == installed.size else {
-                    throw SFTPError.message("上传目标长度已变化。")
+                    throw SFTPError.message("远端目标长度已变化。")
                 }
                 if verifyContent {
-                    guard installed.digest == digest else { throw SFTPError.message("上传目标内容校验失败，已停止删除备份。") }
+                    guard installed.digest == digest else { throw SFTPError.message("远端目标内容校验失败，已停止删除备份。") }
                 } else {
                     result.digest = digest
                 }

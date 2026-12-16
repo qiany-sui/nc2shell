@@ -203,6 +203,86 @@ final class SFTPWorkflowIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testCopyReplacementVerifiesInstalledBytesBeforeDiscardingBackup() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect() }
+        for directory in [false, true] {
+            let base = root.appendingPathComponent(directory ? "tree" : "file")
+            let name = directory ? "nc2-delay-rename/nested/file" : "nc2-delay-rename"
+            let original = try write(base, "from/" + name, Data([1, 2]))
+            let target = try write(base, "to/" + name, Data([3, 4]))
+            let folder = base.appendingPathComponent("to")
+            let source = base.appendingPathComponent("from/nc2-delay-rename")
+            let selected = try await item(client, source)
+            let copy = Task {
+                try await client.copy(selected, from: source.deletingLastPathComponent().path,
+                                      toDirectory: folder.path, resolveConflict: { _ in .replace })
+            }
+            try await eventually { (try? Data(contentsOf: target)) == Data([1, 2]) }
+            try Data([5, 6]).write(to: target)
+            do { _ = try await copy.value; XCTFail("不能在未确认复制内容时删除旧备份") }
+            catch { XCTAssertTrue(error.localizedDescription.contains(".nc2shell-backup-")) }
+            let backup = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+                .first { $0.lastPathComponent.hasPrefix(".nc2shell-backup-") })
+            XCTAssertEqual(try Data(contentsOf: directory ? backup.appendingPathComponent("nested/file") : backup), Data([3, 4]))
+            XCTAssertEqual(try Data(contentsOf: original), Data([1, 2]))
+            XCTAssertEqual(try Data(contentsOf: target), Data([5, 6]))
+        }
+    }
+
+    @MainActor
+    func testMoveReplacementPreservesBackupChangedAfterRename() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect() }
+        let source = try write(root, "from/nc2-delay-backup/new", Data([1])).deletingLastPathComponent()
+        let old = try write(root, "to/nc2-delay-backup/nested/old", Data([2]))
+        let folder = root.appendingPathComponent("to")
+        let file = try await item(client, source)
+        let move = Task {
+            try await client.move(file, from: source.deletingLastPathComponent().path, toDirectory: folder.path,
+                                  resolveConflict: { _ in .replace })
+        }
+        func backup() -> URL? {
+            (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil))?
+                .first { $0.lastPathComponent.hasPrefix(".nc2shell-backup-") }
+        }
+        try await eventually { backup() != nil }
+        let saved = try XCTUnwrap(backup()).appendingPathComponent("nested/old")
+        try Data([3]).write(to: saved)
+        do { _ = try await move.value; XCTFail("不能移除已被修改的备份") }
+        catch { XCTAssertTrue(error.localizedDescription.contains(".nc2shell-backup-")) }
+        XCTAssertEqual(try Data(contentsOf: saved), Data([3]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("nc2-delay-backup/new")), Data([1]))
+    }
+
+    @MainActor
+    func testDirectoryReplacementRefusesChangedDescendantForCopyAndMove() async throws {
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect() }
+        for copy in [true, false] {
+            let base = root.appendingPathComponent(copy ? "copy" : "move")
+            let source = try write(base, "from/tree/new", Data([1]))
+            let target = try write(base, "to/tree/nested/old", Data([2]))
+            let file = try await item(client, source.deletingLastPathComponent())
+            let resolver: TransferConflictResolver = { _ in
+                let date = try FileManager.default.attributesOfItem(atPath: target.path)[.modificationDate]
+                try Data([3]).write(to: target)
+                try FileManager.default.setAttributes([.modificationDate: try XCTUnwrap(date)], ofItemAtPath: target.path)
+                return .replace
+            }
+            let from = base.appendingPathComponent("from").path, to = base.appendingPathComponent("to").path
+            do {
+                if copy { _ = try await client.copy(file, from: from, toDirectory: to, resolveConflict: resolver) }
+                else { _ = try await client.move(file, from: from, toDirectory: to, resolveConflict: resolver) }
+                XCTFail("目录根属性不变时也必须保护已改变的子项")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("变化"), error.localizedDescription) }
+            XCTAssertEqual(try? Data(contentsOf: target), Data([3]))
+            XCTAssertEqual(try? Data(contentsOf: source), Data([1]))
+        }
+    }
+
+    @MainActor
     func testRemoteInstallFailureRestoresOldTargetAndKeepsSourceForCopyAndMove() async throws {
         let (session, client, root) = try await connectedSFTP()
         defer { client.cancel(); session.disconnect(); try? FileManager.default.removeItem(at: root) }

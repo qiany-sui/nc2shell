@@ -292,6 +292,7 @@ public final class TransferCheckpoint: @unchecked Sendable {
         if let journal, journal.taskID != task.id { throw Journal.invalid }
         let upload = task.direction == .upload
         guard task.roots.count == localPaths.count else { throw SFTPError.message("续传任务与本地路径数量不一致。") }
+        try task.requireDistinctRoots(localPaths: localPaths)
         var updated = document
         for (root, local) in zip(task.roots, localPaths) {
             guard Self.canonicalLocal(root.localPath).utf8.elementsEqual(local.utf8) else {

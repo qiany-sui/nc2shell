@@ -147,7 +147,10 @@ final class TransferRecoveryManagerTests: XCTestCase {
         try await ticket.ready()
         let replacement = RecoverableTransfer(id: record.id, account: record.account, name: "other", direction: record.direction,
                                               roots: [.init(localPath: record.roots[0].localPath, remotePath: "/different")])
-        try store.save(replacement)
+        XCTAssertThrowsError(try store.save(replacement))
+        // 模拟不遵循协作锁的外部编辑，完成时仍须核对实际描述。
+        let file = store.checkpointURL(for: record.id).deletingLastPathComponent().appendingPathComponent("task.json")
+        try JSONEncoder().encode(replacement).write(to: file, options: .atomic)
         await manager.finish(ticket, completed: true)
         XCTAssertEqual(try store.load(), [replacement])
         XCTAssertTrue(manager.activeIDs.isEmpty)
@@ -318,6 +321,29 @@ final class TransferRecoveryManagerTests: XCTestCase {
         await assertRejected { try await manager.register(other).ready() }
         XCTAssertEqual(try store.load(), [record])
         XCTAssertTrue(manager.activeIDs.isEmpty)
+    }
+
+    @MainActor
+    func testIndependentManagersCannotResumeRemoveOrAbandonAnActiveTask() async throws {
+        let (root, store, profile, record) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = TransferRecoveryManager(store: store)
+        let owner = try first.register(record)
+        try await owner.ready()
+        let second = TransferRecoveryManager(store: .init(directoryURL: store.directoryURL))
+        await second.waitForUpdates()
+        await assertRejected { try await second.acquire(record.id, profile: profile).ready() }
+        XCTAssertThrowsError(try store.markCleanupStarted(record.id))
+        XCTAssertThrowsError(try store.remove(record.id))
+        await assertRejected { try await second.removeRecord(record) }
+        XCTAssertEqual(try store.load(), [record])
+        await first.finish(owner, completed: false)
+        let resumed = try second.acquire(record.id, profile: profile)
+        try await resumed.ready()
+        await assertRejected { try await first.acquire(record.id, profile: profile, allowingCleanup: true).ready() }
+        XCTAssertThrowsError(try store.remove(record.id))
+        await second.finish(resumed, completed: true)
+        XCTAssertTrue(try store.load().isEmpty)
     }
 
     @MainActor

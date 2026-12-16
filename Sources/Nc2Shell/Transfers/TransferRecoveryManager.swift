@@ -23,6 +23,8 @@ final class TransferRecoveryManager: ObservableObject {
     let store: TransferRecoveryStore
     private let io = DispatchQueue(label: "nc2shell.transfer-recovery", qos: .utility)
     @Published private var leases: [UUID: UUID] = [:]
+    // 从登记发布或领取前一直持有到回调收尾，覆盖排队、冲突等待及两个根之间的空隙。
+    private var taskLocks: [UUID: StorageFileLock] = [:]
     private var lastUpdate: Task<Void, Never>?
     private var verified: [UUID: TransferRecoveryStore.Descriptor] = [:]
 
@@ -56,7 +58,7 @@ final class TransferRecoveryManager: ObservableObject {
 
     // 同时按提交顺序发布结果，避免一次较早的刷新覆盖已经完成的登记或删除。
     private func update(_ change: @escaping @Sendable (TransferRecoveryStore, [RecoverableTransfer]) throws -> [RecoverableTransfer] = { _, records in records },
-                        refresh: Bool = false, group: Registrations? = nil,
+                        refresh: Bool = false, group: Registrations? = nil, acquiring: UUID? = nil,
                         onFailure: @escaping @MainActor (Error) -> Void = { _ in }) -> Task<Void, Error> {
         collecting = nil
         let previous = lastUpdate
@@ -70,16 +72,19 @@ final class TransferRecoveryManager: ObservableObject {
             let reload = refresh || self.error != nil
             do {
                 let previous = verified
-                let (next, problems, checked, failures) = try await perform { store in
+                let (next, problems, checked, failures, locks) = try await perform { store in
                     var (known, problems) = try reload ? store.loadCatalog() : (current, knownIssues)
                     var checked = previous
                     var failures: [UUID: Error] = [:]
+                    var locks: [UUID: StorageFileLock] = [:]
+                    if let acquiring { locks[acquiring] = try store.lockTask(acquiring) }
                     if additions.isEmpty { known = try change(store, known) }
                     else {
-                        failures = try store.register(additions, records: &known, verified: &checked, issues: &problems)
+                        failures = try store.register(additions, records: &known, verified: &checked, issues: &problems, locks: &locks)
                     }
-                    return (known, problems, checked, failures)
+                    return (known, problems, checked, failures, locks)
                 }
+                for (id, lock) in locks where failures[id] == nil { taskLocks[id] = lock }
                 if let group {
                     verified = checked
                     group.failures = failures
@@ -160,7 +165,7 @@ final class TransferRecoveryManager: ObservableObject {
             }
             try store.requireCheckpoint(for: record)
             return records
-        }, onFailure: { _ in self.release(id, token: token) })
+        }, acquiring: id, onFailure: { _ in self.release(id, token: token) })
         return TransferRecoveryTicket(record: record, token: token, manager: self, preparation: preparation)
     }
 
@@ -168,10 +173,11 @@ final class TransferRecoveryManager: ObservableObject {
                     onReusedBytes: @escaping @Sendable (UInt64) -> Void = { _ in }) async throws -> TransferCheckpoint {
         try await ticket.ready()
         let record = ticket.record
+        guard let lock = taskLocks[record.id] else { throw ProfileError("任务占用已失效。") }
         do {
             return try await perform { store in
                 // 等待槽位、统计大小及用户暂停都可能跨越另一次外部修改。
-                guard try store.load(id: record.id) == record else { throw ProfileError("任务在排队期间已变化，请刷新恢复记录。") }
+                try store.requireClaim(lock, for: record)
                 let checkpoint = try store.checkpoint(for: record, onReusedBytes: onReusedBytes)
                 if let localPaths { try checkpoint.bindRoots(for: record, localPaths: localPaths) }
                 return checkpoint
@@ -184,10 +190,10 @@ final class TransferRecoveryManager: ObservableObject {
     }
 
     func markCleanupStarted(_ ticket: TransferRecoveryTicket) async throws -> RecoverableTransfer {
-        guard owns(ticket) else { throw ProfileError("任务占用已失效，请重新检查。") }
+        guard owns(ticket), let lock = taskLocks[ticket.record.id] else { throw ProfileError("任务占用已失效，请重新检查。") }
         let record = ticket.record
         try await update({ store, records in
-            let marked = try store.markCleanupStarted(record.id, expected: record)
+            let marked = try store.markCleanupStarted(record.id, expected: record, held: lock)
             return records.map { $0.id == record.id ? marked : $0 }
         }).value
         guard let marked = records.first(where: { $0.id == record.id }), marked.cleanupStartedAt != nil else {
@@ -200,10 +206,10 @@ final class TransferRecoveryManager: ObservableObject {
     }
 
     func completeCleanup(_ ticket: TransferRecoveryTicket, marked: RecoverableTransfer, checkpoint: TransferCheckpoint) async throws {
-        guard owns(ticket) else { throw ProfileError("任务占用已失效。") }
+        guard owns(ticket), let lock = taskLocks[ticket.record.id] else { throw ProfileError("任务占用已失效。") }
         let id = ticket.record.id
         try await update({ store, records in
-            try store.removeCompletedCleanup(id, expected: marked, completed: checkpoint)
+            try store.removeCompletedCleanup(id, expected: marked, completed: checkpoint, held: lock)
             return records.filter { $0.id != id }
         }, onFailure: { failure in
             // 描述已移除，后续刷新和排队都不能再把该任务当成待恢复记录。
@@ -221,6 +227,7 @@ final class TransferRecoveryManager: ObservableObject {
 
     private func release(_ id: UUID, token: UUID) {
         guard leases[id] == token else { return }
+        taskLocks[id] = nil
         leases[id] = nil
     }
 
@@ -248,8 +255,9 @@ final class TransferRecoveryManager: ObservableObject {
     }
 
     private func remove(_ record: RecoverableTransfer) async throws {
+        let lock = taskLocks[record.id]
         try await update({ store, records in
-            try store.remove(record.id, expected: record)
+            try store.remove(record.id, expected: record, held: lock)
             return records.filter { $0.id != record.id }
         }).value
     }
