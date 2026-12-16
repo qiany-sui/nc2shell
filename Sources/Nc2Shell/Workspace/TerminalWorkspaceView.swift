@@ -338,7 +338,12 @@ private struct TerminalSearchBar: View {
         }.padding(.horizontal, 10).padding(.vertical, 8)
             .onAppear { requestEditing() }
             .onChange(of: adapter.searchFocusRequest) { _, _ in requestEditing() }
-            .onChange(of: editing) { _, value in if value { onFocus() } }
+            .onChange(of: editing) { _, value in
+                guard value else { return }
+                onFocus()
+                // 请求焦点时终端可能还没缩小，过早恢复的选区会被 SwiftTerm 清除。
+                adapter.resumeSearchIfNeeded()
+            }
     }
 
     private func requestEditing() {
@@ -346,7 +351,6 @@ private struct TerminalSearchBar: View {
         DispatchQueue.main.async {
             guard selected, adapter.searchVisible else { return }
             editing = true
-            adapter.resumeSearchIfNeeded()
         }
     }
 }

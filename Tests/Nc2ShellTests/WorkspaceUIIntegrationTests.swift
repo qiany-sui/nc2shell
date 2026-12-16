@@ -204,8 +204,16 @@ final class WorkspaceUIIntegrationTests: XCTestCase {
         let terminal = session.terminal, adapter = session.adapter
         try await eventually(timeout: 3) { window.firstResponder === terminal }
         terminal.feed(text: "match-a\r\nmatch-b\r\n")
-        for pass in 0...2 {
-            if pass == 2 { terminal.feed(text: String(repeating: "line\r\n", count: 600)) }
+        for pass in 0...3 {
+            if pass == 2 {
+                let sidebar = try XCTUnwrap(fields(host).first { $0.placeholderString == "搜索连接" })
+                XCTAssertTrue(window.makeFirstResponder(sidebar))
+                try await eventually(timeout: 3) { sidebar.currentEditor() != nil }
+            }
+            if pass == 3 { terminal.feed(text: String(repeating: "line\r\n", count: 600)) }
+            var matchHeight: CGFloat?
+            let first = adapter.$searchSummary.first { $0 == "1 / 2" }.sink { _ in matchHeight = terminal.frame.height }
+            defer { first.cancel() }
             adapter.showFind()
             try await eventually(timeout: 3) {
                 self.fields(host).first { $0.placeholderString == "搜索输出" }?.currentEditor() != nil
@@ -214,6 +222,7 @@ final class WorkspaceUIIntegrationTests: XCTestCase {
             if pass == 0 { adapter.searchText = "match-" }
             try await eventually(timeout: 3) { adapter.searchSummary == "1 / 2" }
             host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(matchHeight, height, "选中首项时查找栏应已占用终端上方空间")
             XCTAssertEqual(terminal.frame.height, height, "查找计数不能挤动终端")
             XCTAssertEqual(terminal.getSelection(), "match-", "第 \(pass + 1) 次打开查找")
             adapter.showFind(.next)
