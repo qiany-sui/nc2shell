@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import signal
@@ -502,8 +503,48 @@ def serve_connection(connection, host_key, client_key, password, directory):
             shell_temporary.cleanup()
 
 
+def complete_test_list(root):
+    for variable in ("NC2SHELL_TEST_FISH", "NC2SHELL_TEST_TMUX", "NC2SHELL_TEST_ASKPASS_EXECUTABLE"):
+        executable = Path(os.environ.get(variable, ""))
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise SystemExit(f"完整回归需要可执行的 {variable}。")
+    helper = Path(os.environ["NC2SHELL_TEST_ASKPASS_EXECUTABLE"]).resolve()
+    if helper.parts[-3:] != ("Contents", "MacOS", "Nc2Shell") or helper.parents[2].suffix != ".app":
+        raise SystemExit("完整回归需要指定已打包签名的 Nc2Shell 应用。")
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", helper.parents[2]], check=True)
+    result = subprocess.run(["bash", "scripts/swift.sh", "test", "list"], cwd=root, text=True, stdout=subprocess.PIPE, check=True)
+    names = [line for line in result.stdout.splitlines() if re.fullmatch(r"[\w.]+/\w+", line)]
+    if len(names) != len(set(names)) or not all(any(name.startswith(module + ".") for name in names)
+                                               for module in ("Nc2ShellTests", "Nc2ShellCoreTests")):
+        raise SystemExit("未能核实完整的 XCTest 清单或存在重名用例。")
+    return set(names)
+
+
+def verify_test_run(expected, lines):
+    # 此处的 SwiftPM 在 macOS 上只为 Swift Testing 输出 XML。逐项核对 XCTest，避免空报告或跳过被算作成功。
+    passed = set()
+    for line in lines:
+        match = re.match(r"Test Case '-\[([\w.]+) (\w+)\]' (passed|failed|skipped) ", line)
+        if not match:
+            continue
+        name = f"{match[1]}/{match[2]}"
+        if match[3] != "passed" or name in passed or name not in expected:
+            raise SystemExit(f"完整回归出现未通过、重复或清单外用例 {name}。")
+        passed.add(name)
+    missing = expected - passed
+    if missing or not passed:
+        raise SystemExit(f"完整回归缺少 {len(missing)} 项通过结果，首项为 {min(missing, default='未知')}。")
+    print(f"完整回归核对通过，共 {len(passed)} 项，0 跳过。")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
+    arguments = sys.argv[1:]
+    strict = "--require-complete" in arguments
+    if strict and arguments != ["--require-complete"]:
+        raise SystemExit("完整回归不能追加筛选或跳过参数。定向测试请直接使用 --filter。")
+    expected = complete_test_list(root) if strict else None
+    (root / "work").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nc2shell-ssh-", dir=root / "work") as temporary:
         directory = Path(temporary)
         (directory / "My Files").mkdir()
@@ -557,13 +598,24 @@ if [ -n "${NC2_TEST_TMUX_BIN-}" ]; then export PATH="$NC2_TEST_TMUX_BIN:$PATH"; 
         threading.Thread(target=accept, daemon=True).start()
         environment = os.environ | {"NC2SHELL_TEST_FIXTURE": str(fixture)}
         try:
-            result = subprocess.run(["bash", "scripts/swift.sh", "test", *sys.argv[1:]], cwd=root, env=environment)
+            if strict:
+                outcomes = []
+                with subprocess.Popen(["bash", "scripts/swift.sh", "test", "--skip-build"], cwd=root, env=environment,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace") as result:
+                    for line in result.stdout:
+                        print(line, end="", flush=True)
+                        if line.startswith("Test Case "):
+                            outcomes.append(line)
+            else:
+                result = subprocess.run(["bash", "scripts/swift.sh", "test", *arguments], cwd=root, env=environment)
         finally:
             listener.close()
             for worker in workers:
                 worker.join(timeout=12)
         if shutdown_timeout.is_set():
             raise SystemExit("回环 SSH 客户端未在期限内完成通道关闭。")
+        if strict and result.returncode == 0:
+            verify_test_run(expected, outcomes)
         raise SystemExit(result.returncode)
 
 

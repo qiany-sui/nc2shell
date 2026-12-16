@@ -30,6 +30,47 @@ final class CheckpointJournalTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), replacement)
     }
 
+    func testExistingV1ThroughV3StayInPlaceAlongsideJournalTasks() throws {
+        let (store, current) = try fixture()
+        for version in 1...3 {
+            let id = UUID()
+            let directory = store.directoryURL.appendingPathComponent(id.uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            let descriptor = directory.appendingPathComponent("task.json")
+            var task = try manifest(store.checkpointURL(for: current.id).deletingLastPathComponent().appendingPathComponent("task.json"))
+            task["id"] = id.uuidString
+            task["checkpointFormat"] = nil
+            task["requiresCheckpoint"] = nil
+            task["attributes"] = nil
+            var contents: [String: Any] = ["version": version, "records": [:], "roots": [:]]
+            if version == 2 {
+                task["cleanupStartedAt"] = 500
+                contents["cleanupPlan"] = ["taskID": id.uuidString, "items": []]
+            }
+            if version == 3 {
+                let attributes = ["preservePermissions": true, "preserveModificationTime": false]
+                task["attributes"] = attributes
+                contents["attributes"] = attributes
+            }
+            try JSONSerialization.data(withJSONObject: task).write(to: descriptor)
+            let file = directory.appendingPathComponent("checkpoint.json")
+            try JSONSerialization.data(withJSONObject: contents).write(to: file)
+            let legacy = try XCTUnwrap(store.load(id: id))
+            let checkpoint = try store.checkpoint(for: legacy)
+            XCTAssertEqual(checkpoint.attributes.isEnabled, version == 3)
+            XCTAssertEqual(checkpoint.cleanupPlan?.taskID, version == 2 ? id : nil)
+            if version != 2 {
+                try checkpoint.bindRoots(for: legacy, localPaths: ["/local/file"])
+            }
+            try store.save(legacy)
+            XCTAssertNil(try manifest(descriptor)["checkpointFormat"])
+            XCTAssertEqual(try manifest(file)["version"] as? Int, version)
+            XCTAssertNoThrow(try store.checkpoint(for: legacy))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.directoryURL.appendingPathComponent("v4/\(id)").path))
+        }
+        XCTAssertEqual(try store.load().count, 4)
+    }
+
     func testDuplicateIDAcrossVersionsCannotBeClaimedOverwrittenOrRemoved() throws {
         let (store, task) = try fixture()
         let file = store.checkpointURL(for: task.id)
@@ -255,6 +296,57 @@ final class CheckpointJournalTests: XCTestCase {
         let reopened = try store.checkpoint(for: task)
         XCTAssertEqual(Set(reopened.records.map(\.id)), Set(cp.records.map(\.id)))
         XCTAssertTrue(reopened.records.allSatisfy { $0.sourceSnapshot.children == children })
+    }
+
+    func testRepeatedCompactionAndReopenPreserveAllConfirmedEntriesAndLocks() throws {
+        let (store, sample) = try fixture()
+        let roots = (0..<640).map { RecoverableTransfer.Root(localPath: "/local/data/entry-\($0)", remotePath: "/remote/entry-\($0)") }
+        let task = RecoverableTransfer(account: sample.account, name: "轮换", direction: .upload, roots: roots)
+        try store.register(task)
+        var checkpoint = try store.checkpoint(for: task)
+        try checkpoint.bindRoots(for: task, localPaths: roots.map(\.localPath))
+        let folder = checkpoint.fileURL.deletingLastPathComponent()
+        func lockIDs() throws -> [ino_t] {
+            try ["metadata.lock", "checkpoint.json.lock"].map {
+                try XCTUnwrap(CheckpointFile.Revision.named(folder.appendingPathComponent($0))).inode
+            }
+        }
+        let locks = try lockIDs()
+        let snapshot = TransferCheckpoint.Snapshot(directory: false, size: 32768, modified: 1, digest: String(repeating: "f", count: 64))
+        var generations = Set<String>()
+        for index in stride(from: 0, to: roots.count, by: 32) {
+            try checkpoint.begin()
+            do {
+                defer { checkpoint.end() }
+                for root in roots[index..<(index + 32)] {
+                    let key = TransferCheckpoint.key(upload: true, source: root.localPath, requested: root.remotePath)
+                    var record = TransferCheckpoint.Record(id: checkpoint.identifier(for: key), source: root.localPath, requested: root.remotePath,
+                                                           upload: true, canKeepBoth: true, sourceSnapshot: snapshot, target: root.remotePath, choice: .new)
+                    try checkpoint.save(record, key: key)
+                    record.phase = .copying
+                    try checkpoint.save(record, key: key)
+                    record.offset = 32768
+                    record.prefixDigest = snapshot.digest
+                    try checkpoint.save(record, key: key)
+                    record.phase = .installing
+                    try checkpoint.save(record, key: key)
+                    record.phase = .complete
+                    record.result = snapshot
+                    record.bytes = 32768
+                    try checkpoint.save(record, key: key)
+                }
+            }
+            generations.insert(try XCTUnwrap(manifest(checkpoint.fileURL)["generation"] as? String))
+            checkpoint = try store.checkpoint(for: task)
+            XCTAssertEqual(checkpoint.records.count, index + 32)
+            XCTAssertTrue(checkpoint.records.allSatisfy { $0.phase == .complete && $0.bytes == 32768 && $0.offset == 32768 })
+        }
+        XCTAssertGreaterThanOrEqual(generations.count, 3)
+        XCTAssertEqual(try checkpoint.cleanupRoots(for: task).count, roots.count)
+        try store.remove(task.id)
+        try store.removeOrphanedMetadata(expected: XCTUnwrap(store.orphanedMetadata().first))
+        XCTAssertEqual(try lockIDs(), locks)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), ["checkpoint.json.lock", "metadata.lock"])
     }
 
     func testOldCheckpointCannotAdoptV4AndV4RootCannotBeALink() throws {

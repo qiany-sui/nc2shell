@@ -523,6 +523,121 @@ final class TerminalFeaturesTests: XCTestCase {
     }
 
     @MainActor
+    func testReconnectPreparesLongHistoryWithoutTouchingOldViewOrReplayingModes() async throws {
+        let session = TerminalSession(profile: .init(name: "历史", host: "example.test"), environment: makeTestEnvironment())
+        let old = session.terminal
+        let row = "中文🍊 history-1234567890"
+        old.feed(text: "\u{1b}[?1000h\u{1b}[?1hFIRST\r\n" + String(repeating: row + "\r\n", count: 3_000) + "LAST")
+        let snapshot = old.getTerminal().getBufferAsData()
+        let view = try await session.adapter.prepareReconnect()
+        XCTAssertTrue(session.terminal === old)
+        XCTAssertEqual(old.getTerminal().getBufferAsData(), snapshot)
+        session.adapter.reset(restoring: view)
+        XCTAssertNil(old.terminalDelegate)
+        XCTAssertTrue(session.terminal === view)
+        let screen = view.getTerminal()
+        var lines: [String] = []
+        while let line = screen.bufferLine(atRow: lines.count) {
+            lines.append(line.translateToString(trimRight: true, skipNullCellsFollowingWide: true, characterProvider: screen.getCharacter(for:)))
+        }
+        let history = lines.joined(separator: "\n")
+        XCTAssertEqual(lines.filter { $0 == row }.count, 3_000)
+        XCTAssertTrue(history.hasPrefix("FIRST\n"))
+        XCTAssertTrue(history.contains("LAST\n[Nc2Shell 正在尝试自动重连"))
+        XCTAssertFalse(history.contains("\u{fffd}"))
+        XCTAssertEqual(view.getTerminal().mouseMode, .off)
+        XCTAssertFalse(view.getTerminal().applicationCursor)
+    }
+
+    @MainActor
+    func testReconnectPreparationCanBeCancelledBeforeReplacement() async throws {
+        let session = TerminalSession(profile: .init(name: "取消恢复", host: "example.test"), environment: makeTestEnvironment())
+        let old = session.terminal
+        old.feed(text: String(repeating: "saved history\r\n", count: 4_000))
+        let snapshot = old.getTerminal().getBufferAsData()
+        let work = Task { try await session.adapter.prepareReconnect() }
+        await Task.yield()
+        work.cancel()
+        do { _ = try await work.value; XCTFail("取消后不应发布新终端") }
+        catch is CancellationError {}
+        XCTAssertTrue(session.terminal === old)
+        XCTAssertEqual(old.getTerminal().getBufferAsData(), snapshot)
+    }
+
+    @MainActor
+    func testLongHistoryCoalescesEditsAndExplicitSearchRunsImmediately() async throws {
+        let session = TerminalSession(profile: .init(name: "查找", host: "example.test"), environment: makeTestEnvironment())
+        let adapter = session.adapter
+        session.terminal.feed(text: "ANCHOR-ONE\r\n" + String(repeating: "line\r\n", count: 2_000) + "ANCHOR-TWO\r\n")
+        adapter.showFind()
+        adapter.searchText = "ANCHOR-ONE"
+        adapter.searchText = "ANCHOR"
+        XCTAssertEqual(adapter.searchSummary, "")
+        XCTAssertFalse(session.terminal.selection.active)
+        try await eventually { adapter.searchSummary == "1 / 2" }
+        adapter.showFind(.next)
+        XCTAssertEqual(adapter.searchSummary, "2 / 2")
+        adapter.searchText = "ANCHOR-ONE"
+        adapter.showFind(.next)
+        XCTAssertEqual(adapter.searchSummary, "1 / 1")
+        adapter.searchText = "DO-NOT-RUN"
+        adapter.closeSearch()
+        XCTAssertFalse(session.terminal.selection.active)
+        adapter.showFind()
+        adapter.searchText = "ANCHOR"
+        try await eventually { adapter.searchSummary == "1 / 2" }
+        adapter.searchText = ""
+        XCTAssertEqual(adapter.searchSummary, "")
+        XCTAssertFalse(session.terminal.selection.active)
+    }
+
+    @MainActor
+    func testLongHistoryLiteralPreservesWrappedUnicodeRegexAndLateOutput() async throws {
+        let session = TerminalSession(profile: .init(name: "长历史", host: "example.test"), environment: makeTestEnvironment())
+        let adapter = session.adapter
+        let prefix = String(repeating: "x", count: session.terminal.getTerminal().cols - 3)
+        adapter.receive(Array((String(repeating: "line\r\n", count: 1_000) + "中文🍊\r\n").utf8)[...])
+        adapter.showFind()
+        adapter.searchText = "没有结果"
+        try await eventually { adapter.searchSummary == "无匹配" }
+        adapter.searchText = "中文🍊"
+        try await eventually { adapter.searchSummary == "1 / 1" }
+        adapter.searchText = "LATE-RESULT"
+        adapter.receive(Array((prefix + "late-result\r\n").utf8)[...])
+        try await eventually { adapter.searchSummary == "1 / 1" }
+        adapter.searchOptions.caseSensitive = true
+        try await eventually { adapter.searchSummary == "无匹配" }
+        adapter.searchOptions.regex = true
+        adapter.searchText = "late-.+"
+        try await eventually { adapter.searchSummary == "1 / 1" }
+        adapter.searchText = "["
+        try await eventually { adapter.searchSummary == "正则表达式无效" }
+    }
+
+    @MainActor
+    func testOutputDoesNotRestoreChangedOrManuallyClearedSearchSelection() {
+        let session = TerminalSession(profile: .init(name: "查找", host: "example.test"), environment: makeTestEnvironment())
+        let adapter = session.adapter, terminal = session.terminal
+        terminal.feed(text: "match-a\r\nmatch-b")
+        adapter.showFind()
+        adapter.searchText = "match-a"
+        terminal.selectNone()
+        adapter.receive(Array("\r".utf8)[...])
+        XCTAssertFalse(terminal.selectionActive)
+        adapter.searchText = "match-b"
+        XCTAssertEqual(terminal.getSelection(), "match-b")
+        adapter.receive(Array("\rchanged".utf8)[...])
+        XCTAssertFalse(terminal.selectionActive)
+        adapter.searchText = "match-a"
+        terminal.selectAll()
+        adapter.receive(Array("\r".utf8)[...])
+        XCTAssertFalse(terminal.selectionActive)
+        adapter.showFind(.next)
+        adapter.receive(Array("\u{1b}[?1049h".utf8)[...])
+        XCTAssertFalse(terminal.selectionActive)
+    }
+
+    @MainActor
     func testSearchUsesScrollbackAndKeepsTerminalOutputUnchanged() async throws {
         let session = TerminalSession(profile: .init(name: "Test", host: "example.test"), environment: makeTestEnvironment())
         session.runtime.dataReceived(slice: Array("中文 alpha\r\n中文 Alpha\r\n".utf8)[...])
@@ -573,7 +688,7 @@ final class TerminalFeaturesTests: XCTestCase {
     func testWriterPreservesSplitCharactersAndFlushesLastPartialSequence() async throws {
         let target = try temporaryDirectory().appendingPathComponent("ordered.log")
         let delivery = DispatchQueue(label: "test.log-delivery", target: .main)
-        let writer = TerminalLogWriter(try TerminalOutputLog(fileURL: target), delivery: delivery) { _ in XCTFail("写入异常") }
+        let writer = TerminalLogWriter(delivery: delivery, open: { try TerminalOutputLog(fileURL: target) }) { _ in XCTFail("写入异常") }
         let bytes = Array("中文\u{1b}[31m末尾\u{1b}[0m\r\n".utf8) + [0xe4, 0xb8]
         for byte in bytes { writer.append([byte][...]) }
         try await writer.close()
@@ -581,10 +696,27 @@ final class TerminalFeaturesTests: XCTestCase {
     }
 
     @MainActor
+    func testSlowLogCreationDoesNotBlockMainQueueOrLoseImmediateOutput() async throws {
+        let target = try temporaryDirectory().appendingPathComponent("opening.log")
+        let delivery = DispatchQueue(label: "test.slow-log-open", target: .main)
+        let gate = DispatchSemaphore(value: 0)
+        let writer = TerminalLogWriter(delivery: delivery, open: {
+            XCTAssertFalse(Thread.isMainThread)
+            XCTAssertEqual(gate.wait(timeout: .now() + 5), .success)
+            return try TerminalOutputLog(fileURL: target)
+        }) { _ in XCTFail("打开失败") }
+        writer.append(Array("FIRST\r\n".utf8)[...])
+        writer.append(Array("最后一段".utf8)[...])
+        DispatchQueue.main.async { gate.signal() }
+        try await writer.close()
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "FIRST\r\n最后一段")
+    }
+
+    @MainActor
     func testSlowLogPausesOnlyItsDeliveryQueueAndDrainsEveryByte() async throws {
         let pipe = Pipe()
         let delivery = DispatchQueue(label: "test.slow-log-delivery", target: .main)
-        let writer = TerminalLogWriter(TerminalOutputLog(handle: pipe.fileHandleForWriting), delivery: delivery) { _ in
+        let writer = TerminalLogWriter(delivery: delivery, open: { TerminalOutputLog(handle: pipe.fileHandleForWriting) }) { _ in
             XCTFail("写管道不应失败")
         }
         let gate = DispatchSemaphore(value: 0)
@@ -614,9 +746,9 @@ final class TerminalFeaturesTests: XCTestCase {
     func testWriterDeliversOneFailureAndDoesNotContinueOnClosedHandle() async throws {
         let target = try temporaryDirectory().appendingPathComponent("unwritable.log")
         try Data("unchanged".utf8).write(to: target)
-        let log = try TerminalOutputLog(handle: FileHandle(forReadingFrom: target))
         var failures = 0
-        let writer = TerminalLogWriter(log, delivery: DispatchQueue(label: "test.log-error", target: .main)) { _ in failures += 1 }
+        let writer = TerminalLogWriter(delivery: DispatchQueue(label: "test.log-error", target: .main),
+                                       open: { try TerminalOutputLog(handle: FileHandle(forReadingFrom: target)) }) { _ in failures += 1 }
         for _ in 0..<10 { writer.append([65][...]) }
         do {
             try await writer.close()

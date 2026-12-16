@@ -32,6 +32,7 @@ final class SSHRuntime: ObservableObject {
     private var automaticReconnectUsed = false
     private var reconnectTimer: Timer?
     private var reconnectPreflight: SSHReconnectPreflight?
+    private var reconnectTask: Task<Void, Never>?
     private var reconnectGeneration = UUID()
 
     var isRunning: Bool { state == .connecting || state == .connected || state == .reconnecting || state == .disconnecting }
@@ -54,11 +55,12 @@ final class SSHRuntime: ObservableObject {
         reconnectTimer?.invalidate(); reconnectTimer = nil; reconnectGeneration = UUID()
         automaticReconnectUsed = false
         requestedRememberedPassword = useRememberedPassword
-        startConnection(automatic: false)
+        startConnection()
     }
 
-    private func startConnection(automatic: Bool) {
+    private func startConnection(restoring view: SessionTerminalView? = nil) {
         guard !isRunning else { return }
+        let automatic = view != nil
         adapter.stopLogging()
         authenticatedProcess = false
         do {
@@ -86,7 +88,7 @@ final class SSHRuntime: ObservableObject {
                 passwordBroker = try SSHPasswordBroker(directory: directory, profile: profile, executable: askpassExecutable,
                                                        source: source, allowsInteractivePrompts: !automatic)
             }
-            adapter.reset(automatic: automatic)
+            adapter.reset(restoring: view)
             let delegate = SessionProcessDelegate(owner: self)
             let child = LocalProcess(delegate: delegate, dispatchQueue: adapter.outputQueue)
             delegate.process = child
@@ -147,6 +149,7 @@ final class SSHRuntime: ObservableObject {
         if state == .reconnecting {
             reconnectTimer?.invalidate(); reconnectTimer = nil; reconnectGeneration = UUID()
             reconnectPreflight?.cancel(); reconnectPreflight = nil
+            reconnectTask?.cancel(); reconnectTask = nil
             state = .disconnected; statusText = "已取消自动重连"
             cleanup(); onEnded?()
             return
@@ -262,7 +265,8 @@ final class SSHRuntime: ObservableObject {
         let check = SSHReconnectPreflight()
         reconnectPreflight = check
         statusText = "正在检查自动重连配置…"
-        Task {
+        reconnectTask = Task {
+            defer { if reconnectGeneration == generation { reconnectTask = nil } }
             do {
                 let arguments = try SSHCommand.sessionArguments(profile: profile, controlPath: "/tmp/nc2-configuration-check",
                                                                  automatic: true, usingPassword: requestedRememberedPassword && authentication.source.isAutomatic,
@@ -270,8 +274,11 @@ final class SSHRuntime: ObservableObject {
                 try await check.run(arguments: arguments)
                 guard state == .reconnecting, reconnectGeneration == generation else { return }
                 reconnectPreflight = nil
+                statusText = "正在恢复终端历史…"
+                let restored = try await adapter.prepareReconnect()
+                guard state == .reconnecting, reconnectGeneration == generation else { return }
                 state = .disconnected
-                startConnection(automatic: true)
+                startConnection(restoring: restored)
             } catch {
                 guard state == .reconnecting, reconnectGeneration == generation else { return }
                 reconnectPreflight = nil
@@ -317,6 +324,7 @@ final class SSHRuntime: ObservableObject {
         terminationTimer?.invalidate()
         reconnectTimer?.invalidate()
         reconnectPreflight?.cancel()
+        reconnectTask?.cancel()
         if let process, process.running, process.shellPid > 0 {
             let pid = process.shellPid
             kill(pid, SIGTERM)

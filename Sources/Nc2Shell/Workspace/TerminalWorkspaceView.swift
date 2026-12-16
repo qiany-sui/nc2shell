@@ -113,10 +113,12 @@ private struct SessionPane: View {
             if session.state == .connecting || session.state == .reconnecting || session.state == .failed {
                 connectionFeedback
             }
-            if let url = session.adapter.logURL {
+            if session.adapter.isLogging {
                 HStack {
                     Image(systemName: "record.circle.fill").foregroundStyle(.red)
-                    Text("记录中：\(url.lastPathComponent)").lineLimit(1).truncationMode(.middle).help(url.path)
+                    if let url = session.adapter.logURL {
+                        Text("记录中：\(url.lastPathComponent)").lineLimit(1).truncationMode(.middle).help(url.path)
+                    } else { Text("正在创建日志…") }
                     Spacer()
                     Button("停止", action: session.adapter.stopLogging)
                 }.font(.caption).padding(.horizontal, 10).padding(.bottom, 6)
@@ -154,7 +156,7 @@ private struct SessionPane: View {
             Spacer(minLength: 2)
             Menu {
                 Button("查找终端内容") { focus(); session.adapter.showFind() }
-                Button(session.adapter.logURL == nil ? "开始会话日志…" : "停止会话日志") { session.adapter.toggleLogging() }
+                Button(session.adapter.isLogging ? "停止会话日志" : "开始会话日志…") { session.adapter.toggleLogging() }
                     .disabled(session.state != .connected)
                 Divider()
                 if session.state == .reconnecting {
@@ -330,9 +332,9 @@ private struct TerminalSearchBar: View {
                 Button { adapter.closeSearch() } label: { Image(systemName: "xmark").font(.system(size: 13)) }
                     .buttonToolTip("关闭查找").accessibilityLabel("关闭查找")
             }.buttonStyle(WorkspaceIconButton(foreground: Color(nsColor: adapter.theme.foreground)))
-            if !adapter.searchSummary.isEmpty {
-                Text(adapter.searchSummary).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-            }
+            // 计数出现或等待下一轮查找时保持高度，避免终端缩放清掉刚选中的匹配。
+            Text(adapter.searchSummary.isEmpty ? " " : adapter.searchSummary)
+                .font(.caption2).foregroundStyle(.secondary).lineLimit(1).accessibilityHidden(adapter.searchSummary.isEmpty)
         }.padding(.horizontal, 10).padding(.vertical, 8)
             .onAppear { requestEditing() }
             .onChange(of: adapter.searchFocusRequest) { _, _ in requestEditing() }
@@ -341,7 +343,11 @@ private struct TerminalSearchBar: View {
 
     private func requestEditing() {
         // 等输入框加入窗口，避免原输入框的焦点同步覆盖这次请求。
-        DispatchQueue.main.async { if selected && adapter.searchVisible { editing = true } }
+        DispatchQueue.main.async {
+            guard selected, adapter.searchVisible else { return }
+            editing = true
+            adapter.resumeSearchIfNeeded()
+        }
     }
 }
 

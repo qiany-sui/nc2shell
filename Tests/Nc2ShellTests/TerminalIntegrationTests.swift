@@ -272,6 +272,53 @@ final class TerminalIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testLogCreationReturnsBeforePublishingAndStopDrainsOpeningWriter() async throws {
+        let fixture = try loopbackFixture(), root = try temporaryDirectory(), session = makeSession(fixture)
+        session.start()
+        defer { session.disconnect() }
+        try await eventually { session.state == .connected && session.files.locationValidated }
+        let file = root.appendingPathComponent("opening.log"), next = root.appendingPathComponent("next.log")
+        try session.adapter.startLogging(to: file)
+        XCTAssertNil(session.adapter.logURL)
+        XCTAssertThrowsError(try session.adapter.startLogging(to: next))
+        session.adapter.receive(Array("OPENING-\u{1b}[31m中文\u{1b}[0m\r\n".utf8)[...])
+        session.adapter.stopLogging()
+        let firstClose = session.adapter.pendingLogClose
+        try session.adapter.startLogging(to: next)
+        await firstClose?.value
+        try await eventually { session.adapter.logURL == next }
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "OPENING-中文\r\n")
+        XCTAssertNil(session.adapter.logError)
+        session.adapter.stopLogging()
+        await session.adapter.pendingLogClose?.value
+        XCTAssertNil(session.adapter.logURL)
+    }
+
+    @MainActor
+    func testLoopbackPromptRedrawKeepsUnchangedSearchMatchForNavigation() async throws {
+        let fixture = try loopbackFixture(), session = makeSession(fixture)
+        session.start()
+        defer { session.disconnect() }
+        try await eventually { session.state == .connected && session.files.locationValidated }
+        session.terminal.send(txt: "printf 'NAV_%s\\n' HIT HIT\r")
+        try await eventually { self.output(session).components(separatedBy: "NAV_HIT").count == 3 }
+        let adapter = session.adapter
+        adapter.showFind()
+        adapter.searchText = "NAV_HIT"
+        adapter.closeSearch()
+        adapter.showFind()
+        try await eventually { adapter.searchSummary == "1 / 2" }
+        // 真实 PTY 在显示查找栏后还可能收到提示符重绘，命中行本身没有改变。
+        session.terminal.send(txt: "printf '\\rREFRESH_%s\\n' DONE\r")
+        try await eventually { self.output(session).contains("REFRESH_DONE") }
+        XCTAssertEqual(session.terminal.getSelection(), "NAV_HIT")
+        adapter.showFind(.next)
+        XCTAssertEqual(adapter.searchSummary, "2 / 2")
+        adapter.showFind(.previous)
+        XCTAssertEqual(adapter.searchSummary, "1 / 2")
+    }
+
+    @MainActor
     func testManualLogOnlyCapturesRemoteOutputAndStopsAcrossDisconnectAndReconnect() async throws {
         let fixture = try loopbackFixture(), root = try temporaryDirectory(), session = makeSession(fixture)
         session.start()
@@ -298,7 +345,10 @@ final class TerminalIntegrationTests: XCTestCase {
         session.terminal.send(txt: "printf 'AFTER_%s\\n' STOP\r")
         try await eventually { self.output(session).contains("AFTER_STOP") }
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), firstLog)
-        XCTAssertThrowsError(try session.adapter.startLogging(to: file))
+        try session.adapter.startLogging(to: file)
+        try await eventually { !session.adapter.isLogging && session.adapter.logError != nil }
+        XCTAssertTrue(session.adapter.logError?.contains("已存在") == true)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), firstLog)
         XCTAssertEqual(session.state, .connected)
         let disconnectFile = root.appendingPathComponent("disconnect.log")
         try session.adapter.startLogging(to: disconnectFile)

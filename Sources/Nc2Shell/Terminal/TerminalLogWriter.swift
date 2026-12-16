@@ -5,36 +5,48 @@ import Foundation
 final class TerminalLogWriter {
     // FileHandle 与跨块解析状态只由同一个串行写队列访问。
     private final class Sink: @unchecked Sendable {
-        let log: TerminalOutputLog
+        private var log: TerminalOutputLog?
         private var failure: Error?
 
-        init(_ log: TerminalOutputLog) { self.log = log }
+        func open(_ create: () throws -> TerminalOutputLog) -> Bool {
+            do { log = try create(); return true }
+            catch { failure = error; return false }
+        }
 
         func write(_ bytes: ArraySlice<UInt8>) -> Bool {
-            guard failure == nil else { return false }
+            guard let log, failure == nil else { return false }
             do { try log.append(bytes); return false }
             catch { failure = error; return true }
         }
 
         func close() throws {
-            if let failure { try? log.close(); throw failure }
-            try log.close()
+            if let failure { try? log?.close(); throw failure }
+            try log?.close()
         }
     }
 
     private let io = DispatchQueue(label: "nc2shell.terminal-log", qos: .utility)
     private let delivery: DispatchQueue
-    private let sink: Sink
+    private let sink = Sink()
     private let onFailure: @MainActor (TerminalLogWriter) -> Void
     private var bytesPending = 0
     private var blocksPending = 0
     private(set) var isSuspended = false
 
-    init(_ log: TerminalOutputLog, delivery: DispatchQueue, onFailure: @escaping @MainActor (TerminalLogWriter) -> Void) {
+    init(delivery: DispatchQueue, open: @escaping @Sendable () throws -> TerminalOutputLog,
+         onOpened: (@MainActor (TerminalLogWriter) -> Void)? = nil,
+         onFailure: @escaping @MainActor (TerminalLogWriter) -> Void) {
         precondition(delivery !== DispatchQueue.main)
-        self.sink = Sink(log)
         self.delivery = delivery
         self.onFailure = onFailure
+        // 创建、写入、关闭在同一队列排队，慢盘打开期间收到的首段输出也受原有反压保护。
+        io.async { [self, sink] in
+            let opened = sink.open(open)
+            DispatchQueue.main.async {
+                if opened { onOpened?(self) }
+                else { self.onFailure(self) }
+            }
+        }
     }
 
     func append(_ bytes: ArraySlice<UInt8>) {

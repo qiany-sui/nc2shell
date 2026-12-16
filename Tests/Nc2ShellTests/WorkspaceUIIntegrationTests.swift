@@ -187,6 +187,42 @@ final class WorkspaceUIIntegrationTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSearchFirstMatchSurvivesCountLayoutAndReopening() async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                                settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
+        let session = try XCTUnwrap(model.connect(.init(name: "查找", host: "unused.test")))
+        let host = NSHostingView(rootView: ContentView(model: model))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 650), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.contentView = nil; window.close() }
+        let terminal = session.terminal, adapter = session.adapter
+        try await eventually(timeout: 3) { window.firstResponder === terminal }
+        terminal.feed(text: "match-a\r\nmatch-b\r\n")
+        for pass in 0...2 {
+            if pass == 2 { terminal.feed(text: String(repeating: "line\r\n", count: 600)) }
+            adapter.showFind()
+            try await eventually(timeout: 3) {
+                self.fields(host).first { $0.placeholderString == "搜索输出" }?.currentEditor() != nil
+            }
+            let height = terminal.frame.height
+            if pass == 0 { adapter.searchText = "match-" }
+            try await eventually(timeout: 3) { adapter.searchSummary == "1 / 2" }
+            host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(terminal.frame.height, height, "查找计数不能挤动终端")
+            XCTAssertEqual(terminal.getSelection(), "match-", "第 \(pass + 1) 次打开查找")
+            adapter.showFind(.next)
+            XCTAssertEqual(adapter.searchSummary, "2 / 2", "第一次导航应前进到第二项")
+            adapter.closeSearch()
+            try await eventually(timeout: 3) { window.firstResponder === terminal }
+        }
+    }
+
     @MainActor private func fields(_ view: NSView) -> [NSTextField] {
         (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap(fields)
     }

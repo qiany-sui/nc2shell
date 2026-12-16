@@ -326,7 +326,7 @@ struct ContentView: View {
                     .accessibilityLabel(model.filesVisible ? "收起文件面板" : "展开文件面板").disabled(model.selectedSession == nil)
                 Menu {
                     if let session = model.selectedSession {
-                        Button(session.adapter.logURL == nil ? "开始会话日志…" : "停止会话日志") { session.adapter.toggleLogging() }
+                        Button(session.adapter.isLogging ? "停止会话日志" : "开始会话日志…") { session.adapter.toggleLogging() }
                             .disabled(session.state != .connected)
                         if session.state == .reconnecting {
                             Button("取消自动重连", action: session.disconnect)

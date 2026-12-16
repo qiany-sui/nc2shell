@@ -84,6 +84,8 @@ open dist/Nc2Shell.app
 
 终端默认字号为 16pt、回滚历史为 10,000 行，Option 默认作为 Alt/Meta。设置中可调整字号、历史容量、主题和 Option 输入行为。
 
+查找长历史时，连续输入会合并处理。回车、上一项和下一项会立即发起查找。自动重连在新终端中分批恢复旧文字，准备期间仍可取消，旧输出不会作为命令发送。
+
 多个实例同时保存设置或收藏时，请在另一处保存结束后重试。设置写到一半时应用意外退出，下次启动会核对两份设置，恢复原有内容或保留已完整保存的新内容。遇到外部改动或恢复记录损坏时会停止写入并提示检查，原件请保留。旧版本不识别这些锁和恢复记录，请避免跨版本同时写入。
 
 ### 3. 浏览与传输文件
@@ -157,7 +159,7 @@ open dist/Nc2Shell.app
 
 已有的 `connections.json` 和钥匙串条目无需迁移。配置和钥匙串分开存储，无法保证系统中断时同时写入成功。仅修改密码也会更新修订号，旧窗口保存前可能需要先取消编辑并重新载入。请避免与不识别辅助文件的旧版应用或外部程序同时编辑，不要手动移除锁文件或状态文件。
 
-会话日志默认关闭，仅在认证成功后由用户选择新文件开启，记录后续远端输出。日志不读取键盘输入，但远端回显仍可能包含密码、令牌或其他敏感内容，分享前需要检查。
+会话日志默认关闭，仅在认证成功后由用户选择新文件开启，记录后续远端输出。文件在后台独占创建，期间收到的输出按顺序排队。文件已存在或写入失败时会提示并停止记录，终端仍可使用。日志不读取键盘输入，但远端回显仍可能包含密码、令牌或其他敏感内容，分享前需要检查。
 
 应用保留 SSH 主机密钥校验，并禁止远端通过 OSC52 读写本机剪贴板。JSON 配置损坏或不可读时会显示错误并阻止覆盖，不应通过删除整个应用数据目录来处理加载问题。
 
@@ -193,6 +195,8 @@ bash scripts/swift.sh test
 python3 scripts/test-build-app.py
 ```
 
+运行 `python3 scripts/test-recovery.py` 可在临时目录内验证跨进程锁、日志短写、空间不足、进程中断及清理重试。脚本仅在临时编译副本注入故障，不连接服务器。旧格式兼容和多次日志换代由 `CheckpointJournalTests` 覆盖。
+
 ### 本地回环 SSH/SFTP 测试
 
 测试服务只监听 `127.0.0.1`，在 `work/` 下创建临时目录，并生成独立密码、密钥和 known_hosts；正常结束后自动回收。不要用真实服务器、连接配置或凭据替代测试夹具。
@@ -212,6 +216,8 @@ NC2SHELL_TEST_ASKPASS_EXECUTABLE="$PWD/dist/Nc2Shell.app/Contents/MacOS/Nc2Shell
 ```
 
 可在命令末尾追加 `--filter 'SessionTests|RemoteDirectoryBookmarkTests'` 来选择用例。Fish/tmux 测试还需要通过 `NC2SHELL_TEST_FISH`、`NC2SHELL_TEST_TMUX` 指定可执行文件；使用独立 terminfo 时设置 `NC2SHELL_TEST_TERMINFO`。这些可选工具及本机验证记录不随源码发布，未提供时相关用例会跳过。
+
+完整验收时，指定已签名的应用、Fish 和 tmux 后，单独追加 `--require-complete`。脚本会检查应用签名，逐项核对 SwiftPM 发现的 XCTest 与实际结果。缺项、重复、跳过和失败都返回非零状态。可运行 `work/ssh-test-venv/bin/python scripts/test-integration-smoke.py` 离线验证判定逻辑。
 
 测试使用 [TestEnvironment](Tests/Nc2ShellTests/TestEnvironment.swift) 注入临时收藏、设置、恢复目录和隔离凭据。真实回环测试通过 [LoopbackFixture](Tests/Nc2ShellTests/LoopbackFixture.swift) 共用连接参数和等待条件。不要给整个回环服务额外套用会阻止进程观察或改变特殊权限位的沙箱，否则可能改变被测行为。
 
