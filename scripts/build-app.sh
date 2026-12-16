@@ -29,7 +29,7 @@ shutil.copy2(root / "Assets/AppIcon-A-Refined.icns", contents / "Resources/AppIc
 info = {
     "CFBundleExecutable": "Nc2Shell", "CFBundleName": "Nc2Shell",
     "CFBundleDisplayName": "Nc2Shell", "CFBundleIdentifier": "com.nc2oding.Nc2Shell",
-    "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "0.12.30", "CFBundleVersion": "49",
+    "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "0.12.31", "CFBundleVersion": "50",
     "CFBundleIconFile": "AppIcon.icns",
     "LSMinimumSystemVersion": "14.0", "NSPrincipalClass": "NSApplication",
     "NSHighResolutionCapable": True,
