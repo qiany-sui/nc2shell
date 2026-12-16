@@ -1,6 +1,44 @@
 import Foundation
 import Darwin
 
+struct SFTPWritePipe {
+    let handle: FileHandle
+
+    init(_ handle: FileHandle) throws {
+        let fd = handle.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        // 子进程停读时不能卡在一次大于管道剩余空间的 write，关闭时也不能触发 SIGPIPE。
+        guard flags >= 0, fcntl(fd, F_SETNOSIGPIPE, 1) == 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            throw SFTPError.message("无法设置文件连接的写入管道。")
+        }
+        self.handle = handle
+    }
+
+    func write(_ data: Data, deadline: ContinuousClock.Instant, checkCancellation: () throws -> Void) throws {
+        var pipe = pollfd(fd: handle.fileDescriptor, events: Int16(POLLOUT), revents: 0)
+        try data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            var sent = 0
+            while sent < bytes.count {
+                try checkCancellation()
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                guard remaining > .zero else { throw SFTPError.message("文件连接写入超时，传输已停止。") }
+                let count = Darwin.write(pipe.fd, base.advanced(by: sent), bytes.count - sent)
+                if count > 0 { sent += count; continue }
+                if count < 0, errno == EINTR { continue }
+                guard count < 0, errno == EAGAIN else { throw SFTPError.message("写入文件连接失败。") }
+                let interval = min(remaining, .milliseconds(200))
+                let milliseconds = max(1, Int32(interval.components.attoseconds / 1_000_000_000_000_000))
+                let ready = poll(&pipe, 1, milliseconds)
+                if ready < 0, errno == EINTR { continue }
+                guard ready >= 0, pipe.revents & Int16(POLLHUP | POLLERR | POLLNVAL) == 0 else {
+                    throw SFTPError.message("文件连接写入通道已关闭。")
+                }
+            }
+        }
+    }
+}
+
 /// 每个通道只有一个协议队列，暂停、取消和冲突答复仍可从队列之外唤醒。
 final class SFTPTransport: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.nc2oding.sftp", qos: .userInitiated)
@@ -9,7 +47,7 @@ final class SFTPTransport: @unchecked Sendable {
     private var paused = false
     private var conflictWait: ConflictDecisionWait?
     private var child: Process?
-    private var input: FileHandle?
+    private var input: SFTPWritePipe?
     private var output: FileHandle?
     private let arguments: [String]
     private let bandwidthLimiter: TransferBandwidthLimiter?
@@ -45,7 +83,7 @@ final class SFTPTransport: @unchecked Sendable {
         }
     }
 
-    deinit { cancel(); try? input?.close(); try? output?.close() }
+    deinit { cancel(); try? input?.handle.close(); try? output?.close() }
 
     func perform<T>(_ operation: @escaping () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
@@ -81,13 +119,12 @@ final class SFTPTransport: @unchecked Sendable {
         process.standardInput = stdin; process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
         process.terminationHandler = { [weak self] _ in self?.cancel() }
-        // 管道关闭时返回 EPIPE，不能让远端断开导致整个应用收到 SIGPIPE。
-        _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        let writer = try SFTPWritePipe(stdin.fileHandleForWriting)
         lock.lock()
         guard !cancelled else { lock.unlock(); throw SFTPError.message("文件连接已取消。") }
         do { try process.run() } catch { lock.unlock(); throw error }
         child = process
-        input = stdin.fileHandleForWriting; output = stdout.fileHandleForReading
+        input = writer; output = stdout.fileHandleForReading
         lock.unlock()
         try? stdin.fileHandleForReading.close(); try? stdout.fileHandleForWriting.close()
         var hello = SFTPWriter(); hello.byte(1); hello.uint32(3)
@@ -104,16 +141,16 @@ final class SFTPTransport: @unchecked Sendable {
     private func writePacket(_ data: Data) throws {
         var framed = SFTPWriter(); framed.string(data)
         guard let input else { throw SFTPError.message("文件连接未建立。") }
-        try input.write(contentsOf: framed.data)
+        try input.write(framed.data, deadline: .now + .seconds(30), checkCancellation: checkCancellation)
     }
 
     private func readBytes(_ count: Int, checkCancelled: Bool) throws -> Data {
         guard let output else { throw SFTPError.message("文件连接未建立。") }
         var result = Data()
-        let deadline = Date().addingTimeInterval(30)
+        let deadline = ContinuousClock.now + .seconds(30)
         while result.count < count {
             if checkCancelled { try checkCancellation() }
-            guard Date() < deadline else { throw SFTPError.message("文件服务器响应超时。") }
+            guard ContinuousClock.now < deadline else { throw SFTPError.message("文件服务器响应超时。") }
             var descriptor = pollfd(fd: output.fileDescriptor, events: Int16(POLLIN), revents: 0)
             let ready = poll(&descriptor, 1, 200)
             if ready < 0 { if errno == EINTR { continue }; throw SFTPError.message("读取文件连接失败。") }

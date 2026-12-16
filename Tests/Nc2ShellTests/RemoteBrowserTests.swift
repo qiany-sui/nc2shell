@@ -4,6 +4,42 @@ import Nc2ShellCore
 
 final class RemoteBrowserTests: XCTestCase {
     @MainActor
+    func testBulkSelectionUsesCurrentListingIncludingBytesAndAttributes() async throws {
+        let (session, model, root) = try await connectedQueue()
+        defer { model.disconnect(); session.disconnect() }
+        let folder = root.appendingPathComponent("remote")
+        for index in 0..<1023 {
+            try Data().write(to: folder.appendingPathComponent("item-\(index)"))
+        }
+        try Data().write(to: folder.appendingPathComponent("café"))
+        model.refresh()
+        try await eventually { model.canTransfer && model.files.count == 1024 }
+        let files = model.files
+        for size in [256, 512, 1024] {
+            let selection = Array(files.suffix(size))
+            let elapsed = ContinuousClock().measure {
+                XCTAssertTrue(model.canManage(selection))
+                XCTAssertTrue(model.canDownload(selection))
+            }
+            print("SELECTION \(size) elapsed=\(elapsed)")
+        }
+        let actual = try XCTUnwrap(files.first { $0.name == "café" })
+        let other = actual.name.utf8.elementsEqual("café".utf8) ? "cafe\u{301}" : "café"
+        let spelling = RemoteFile(name: other, size: actual.size, mode: actual.mode, modifiedTime: actual.modifiedTime)
+        XCTAssertFalse(model.canDownload([spelling]))
+        XCTAssertFalse(model.canManage([spelling]))
+        let first = try XCTUnwrap(files.first)
+        try Data([1]).write(to: folder.appendingPathComponent(first.name))
+        model.refresh()
+        XCTAssertFalse(model.canDownload(files))
+        try await eventually { model.canTransfer }
+        XCTAssertFalse(model.canManage(files))
+        XCTAssertFalse(model.canDownload(files))
+        XCTAssertTrue(model.canManage(model.files))
+        XCTAssertTrue(model.canDownload(model.files))
+    }
+
+    @MainActor
     func testSelectionNeverMigratesToAnotherUnicodeSpelling() {
         let browser = RemoteBrowserState()
         let file = RemoteFile(name: "caf\u{e9}", size: 3, mode: 0o100600)

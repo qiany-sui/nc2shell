@@ -14,6 +14,7 @@ final class RemoteBrowserModel: ObservableObject {
     private var listingOperation = UUID()
     @Published private(set) var path = ""
     @Published private(set) var files: [RemoteFile] = []
+    private var fileIndexes: [String: Int] = [:]
     @Published private(set) var profile: ConnectionProfile?
     var isConnected: Bool { profile != nil }
     @Published private(set) var isLoading = false
@@ -74,7 +75,7 @@ final class RemoteBrowserModel: ObservableObject {
         connectionID = UUID(); locationRevision = UUID(); dropOperation = UUID()
         isPreparingUpload = false; isLoading = false
         locationValidated = false; following = false; reportedPath = nil; followSuspension = nil
-        files = []; selectedNames = []; path = ""; message = nil
+        files = []; fileIndexes = [:]; selectedNames = []; path = ""; message = nil
         pendingPath = nil; pendingFollowsTerminal = false; loadingPath = nil; validatedRequestedPath = nil
         navigation.reset()
     }
@@ -195,16 +196,18 @@ final class RemoteBrowserModel: ObservableObject {
         let id = UUID(); listingOperation = id
         loadingPath = requested; loadingFollowsTerminal = followed
         validatedRequestedPath = nil
-        isLoading = true; locationValidated = false; error = nil; files = []
+        isLoading = true; locationValidated = false; error = nil; files = []; fileIndexes = [:]
         Task {
             guard listingOperation == id, isConnected else { return }
             do {
                 let client = try makeClient(); listingClient = client
                 let result = try await client.list(path: requested)
                 guard listingOperation == id else { return }
+                let indexes = await Self.indexFiles(result.files)
+                guard listingOperation == id else { return }
                 validatedRequestedPath = requested
                 if !path.utf8.elementsEqual(result.path.utf8) { selectedNames = [] }
-                path = result.path; files = result.files; locationValidated = true
+                path = result.path; files = result.files; fileIndexes = indexes; locationValidated = true
                 if !selectedNames.isEmpty { retainSelection(in: browser.visibleFiles(files)) }
                 navigation.commit(result.path, target: historyTarget)
             } catch {
@@ -239,8 +242,24 @@ final class RemoteBrowserModel: ObservableObject {
         return true
     }
 
+    private nonisolated static func indexFiles(_ files: [RemoteFile]) async -> [String: Int] {
+        var indexes: [String: Int] = [:]
+        indexes.reserveCapacity(files.count)
+        for (index, file) in files.enumerated() { indexes[file.name] = index }
+        return indexes
+    }
+
+    func containsTransferableFiles(_ selected: [RemoteFile]) -> Bool {
+        let files = files
+        return !selected.isEmpty && selected.allSatisfy { file in
+            // 名称索引只用于定位，仍以原始字节和本次列出的全部属性确认选择。
+            guard let index = fileIndexes[file.name], file.kind == .file || file.kind == .directory else { return false }
+            return files[index] == file
+        }
+    }
+
     func canDownload(_ selected: [RemoteFile]) -> Bool {
-        canEnqueue && !selected.isEmpty && selected.allSatisfy { files.contains($0) && ($0.kind == .file || $0.kind == .directory) }
+        canEnqueue && containsTransferableFiles(selected)
     }
 
     func validateSelection(_ expectedPath: String, _ connectionID: UUID, revision: UUID? = nil) -> Bool {

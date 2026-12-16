@@ -115,6 +115,30 @@ final class TransferConflictIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testUploadReplacementReadBudgetPreservesBackupAndInstalledVerification() async throws {
+        struct Request: Decodable { let operation, path: String; let count, offset: Int }
+        let (session, client, root) = try await connectedSFTP()
+        defer { client.cancel(); session.disconnect() }
+        let target = try write(root, "old", String(repeating: "o", count: 16_384))
+        let source = try write(root, "new", String(repeating: "n", count: 32_768))
+        let checkpoint = try TransferCheckpoint(fileURL: root.appendingPathComponent("record.json"))
+        try Data().write(to: root.appendingPathComponent(".nc2-resume-trace-enabled"))
+        try await client.upload(local: source, remote: target.path, resolveConflict: { _ in .replace }, checkpoint: checkpoint)
+        let backup = try XCTUnwrap(checkpoint.records.first?.backup)
+        let trace = try String(contentsOf: root.appendingPathComponent(".nc2-resume-trace.jsonl"), encoding: .utf8)
+        let reads = try trace.split(separator: "\n").map { try JSONDecoder().decode(Request.self, from: Data($0.utf8)) }
+            .filter { $0.operation == "read" && $0.offset == 0 }
+        let old = reads.filter { $0.path == target.path && $0.count == 16_384 }.count
+        let saved = reads.filter { $0.path == backup && $0.count == 16_384 }.count
+        let installed = reads.filter { $0.path == target.path && $0.count == 32_768 }.count
+        print("READS previous=\(old) backup=\(saved) installed=\(installed)")
+        XCTAssertEqual(old, 3)
+        XCTAssertEqual(saved, 1)
+        XCTAssertEqual(installed, 1)
+        XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: source))
+    }
+
+    @MainActor
     func testUploadReplacementReadsOnceAndRetainsBackupWhenReadbackIsInterrupted() async throws {
         struct Request: Decodable { let operation, path: String; let count, offset: Int }
         for action in ["complete", "cancel", "disconnect"] {

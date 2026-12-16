@@ -73,7 +73,7 @@ extension TransferEngine {
             return TransferResult(bytes: bytes, skippedCount: skipped)
         }
 
-        func transferNode(source: String, requested: String, canKeepBoth: Bool, depth: Int) throws {
+        func transferNode(source: String, requested: String, canKeepBoth: Bool, depth: Int, mergeParent: Snapshot? = nil) throws {
             try transport.checkCancellation()
             guard depth < 64 else { throw SFTPError.message("文件夹嵌套超过 64 层。") }
             try RemoteFile.validateName((requested as NSString).lastPathComponent)
@@ -83,7 +83,7 @@ extension TransferEngine {
             }
             let saved = journal.record(key)
             var record = try resolve(saved, source: source, requested: requested, currentSource: currentSource,
-                                     canKeepBoth: canKeepBoth, depth: depth, key: key)
+                                     canKeepBoth: canKeepBoth, depth: depth, key: key, mergeParent: mergeParent)
             do {
                 let initialBytes = bytes, initialSkipped = skipped
                 switch record.phase {
@@ -108,6 +108,10 @@ extension TransferEngine {
                 case .merging:
                     try merge(record, depth: depth)
                 case .prepared, .copying:
+                    // 首次覆盖刚在冲突答复后完整复核了旧目标，续传及改名目标必须独立核对。
+                    if saved != nil || record.choice != .replace {
+                        try storage.requireSnapshot(record.previous, at: record.target, remote: upload, content: true)
+                    }
                     try stageAndInstall(&record, key: key, depth: depth)
                 }
                 try storage.requireSnapshot(currentSource, at: source, remote: !upload, content: upload)
@@ -126,7 +130,7 @@ extension TransferEngine {
         }
 
         private func resolve(_ saved: Record?, source: String, requested: String, currentSource: Snapshot,
-                             canKeepBoth: Bool, depth: Int, key: String) throws -> Record {
+                             canKeepBoth: Bool, depth: Int, key: String, mergeParent: Snapshot?) throws -> Record {
             if let saved {
                 guard saved.canKeepBoth == canKeepBoth, saved.sourceSnapshot.resumable,
                       saved.sourceSnapshot == currentSource else { throw SFTPError.message("来源已变化或缺少大小/修改时间，不能安全续传：\(source)") }
@@ -141,6 +145,9 @@ extension TransferEngine {
                 }
             }
             let previous = try storage.snapshot(requested, remote: upload, content: true, depth: depth, includePermissions: journal.attributes.isEnabled)
+            if let mergeParent, mergeParent.children?[path: (requested as NSString).lastPathComponent] != previous {
+                throw SFTPError.message("合并目标目录成员已变化：\(requested)")
+            }
             var target = requested, existing = previous
             var choice: Record.Choice = .new
             if let previous {
@@ -192,17 +199,12 @@ extension TransferEngine {
             }
             for name in (currentSource.children ?? [:]).keys.sorted() {
                 let childSource = RemoteFile.join(source, name), childTarget = RemoteFile.join(record.target, name)
-                let childKey = TransferCheckpoint.key(upload: upload, source: childSource, requested: childTarget)
-                if journal.record(childKey) == nil {
-                    try storage.requireSnapshot(record.previous?.children?[path: name], at: childTarget, remote: upload, content: true)
-                }
-                try transferNode(source: childSource, requested: childTarget, canKeepBoth: true, depth: depth + 1)
+                try transferNode(source: childSource, requested: childTarget, canKeepBoth: true, depth: depth + 1, mergeParent: record.previous)
             }
         }
 
         private func stageAndInstall(_ record: inout Record, key: String, depth: Int) throws {
             let source = record.source, currentSource = record.sourceSnapshot
-            try storage.requireSnapshot(record.previous, at: record.target, remote: upload, content: true)
             try journal.requireDownloadDirectories(using: storage)
             if record.phase == .prepared {
                 guard try storage.metadata(record.temporary, remote: upload) == nil else {

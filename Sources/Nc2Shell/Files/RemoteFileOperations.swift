@@ -19,9 +19,7 @@ final class RemoteFileOperations {
     var canManageFiles: Bool { directory.canEnqueue && scheduler.isIdle && reservations.isIdle }
 
     func canManage(_ selected: [RemoteFile]) -> Bool {
-        canManageFiles && !selected.isEmpty && selected.allSatisfy {
-            directory.files.contains($0) && ($0.kind == .file || $0.kind == .directory)
-        }
+        canManageFiles && directory.containsTransferableFiles(selected)
     }
 
     func createDirectory(_ name: String, expectedPath: String, connectionID: UUID, revision: UUID) {

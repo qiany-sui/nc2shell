@@ -397,7 +397,7 @@ struct ContentView: View {
         }
         .background(WorkspaceAppearance.inputFill, in: RoundedRectangle(cornerRadius: 5))
         .overlay { RoundedRectangle(cornerRadius: 5).stroke(WorkspaceAppearance.inputBorder).allowsHitTesting(false) }
-        .disabled(model.selectedSession == nil)
+        .disabled(!model.canPerform(.splitColumns))
     }
 
     @ViewBuilder private func tabMenu(_ workspace: TerminalWorkspace) -> some View {

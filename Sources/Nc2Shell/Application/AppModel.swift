@@ -229,7 +229,8 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func split(_ axis: TerminalSplitAxis = .rows) -> TerminalSession? {
-        workspace.split(axis, makeSession: makeSession)
+        guard !lifecycle.isTerminating else { return nil }
+        return workspace.split(axis, makeSession: makeSession)
     }
 
     func saveSettings(terminal: TerminalPreferences, transfer: TransferPreferences) async throws {
@@ -292,6 +293,7 @@ final class AppModel: ObservableObject {
         switch action {
         case .newConnection: return storageError == nil && editor == nil && !isSavingConfiguration
         case .connect: return selectedProfile.map(canConnect) ?? false
+        case .splitColumns, .splitRows: return selectedSession != nil && !lifecycle.isTerminating
         case .nextPane: return selectedWorkspace?.secondarySessionID != nil
         case .toggleLog: return selectedSession?.state == .connected
         default: return selectedSession != nil

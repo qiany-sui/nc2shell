@@ -41,6 +41,25 @@ final class TerminalFeaturesTests: XCTestCase {
     }
 
     @MainActor
+    func testTerminationBlocksSplitCommandsAndDirectCreation() throws {
+        let root = try temporaryDirectory()
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                                settingsStore: .init(fileURL: root.appendingPathComponent("settings.json")))
+        let first = try XCTUnwrap(model.connect(.init(name: "退出分屏", host: "example.test")))
+        XCTAssertTrue(model.canPerform(.splitColumns))
+        model.lifecycle.onAllWorkEnded = {}
+        model.lifecycle.disconnectAll()
+        XCTAssertTrue(model.lifecycle.isTerminating)
+        for action in [TerminalAction.splitColumns, .splitRows] {
+            XCTAssertFalse(model.canPerform(action))
+            model.perform(action)
+        }
+        XCTAssertNil(model.split(.columns))
+        XCTAssertEqual(model.sessions.map(\.id), [first.id])
+        XCTAssertNil(model.selectedWorkspace?.secondarySessionID)
+    }
+
+    @MainActor
     func testDefaultSplitAndColumnPanelsPreserveLayoutAndSessions() throws {
         let root = try temporaryDirectory()
         let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
