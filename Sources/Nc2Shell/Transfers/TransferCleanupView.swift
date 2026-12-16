@@ -85,7 +85,7 @@ struct TransferCleanupView: View {
 struct RecoveryMetadataCleanupView: View {
     let manager: TransferRecoveryManager
     @Environment(\.dismiss) private var dismiss
-    @State private var candidates: [RecoveryMetadataCandidate]?
+    @State private var preview: TransferRecoveryStore.MetadataPreview?
     @State private var working = false
     @State private var error: String?
     @State private var done = false
@@ -93,17 +93,19 @@ struct RecoveryMetadataCleanupView: View {
     var body: some View {
         VStack(spacing: 0) {
             WorkspaceFormHeader(title: "清理无任务的本地恢复资料",
-                                subtitle: "只清理下面列出的本机检查点资料。来源、下载文件及服务器上的内容均会保留。", icon: "externaldrive")
+                                subtitle: "只清理预览中核实的本机检查点。来源、下载文件及服务器上的内容均会保留。", icon: "externaldrive")
                 .padding(.horizontal, 20).padding(.vertical, 10)
             WorkspaceAppearance.line.frame(height: 1)
             cleanupStatus.padding(.horizontal, 20).padding(.vertical, 12)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             HStack {
-                if error != nil { Button("重新检查", action: inspect).buttonStyle(WorkspaceFormButtonStyle()).disabled(working) }
+                if error != nil || preview?.issues.isEmpty == false {
+                    Button("重新检查", action: inspect).buttonStyle(WorkspaceFormButtonStyle()).disabled(working)
+                }
                 Spacer()
                 Button(done ? "关闭" : "取消") { dismiss() }
                     .keyboardShortcut(.cancelAction).buttonStyle(WorkspaceFormButtonStyle()).disabled(working)
-                if let candidates, !candidates.isEmpty, !done {
+                if let candidates = preview?.candidates, !candidates.isEmpty, !done {
                     Button("永久清理这些资料", role: .destructive) { clean(candidates) }
                         .buttonStyle(WorkspaceFormButtonStyle(destructive: true)).disabled(working)
                 }
@@ -124,9 +126,9 @@ struct RecoveryMetadataCleanupView: View {
             }
             if done {
                 WorkspaceFormSection(title: "清理结果", icon: "checkmark.circle") {
-                    Text("本地恢复资料清理完成。").font(.system(size: 13))
+                    Text("已清理预览中核实的资料。").font(.system(size: 13))
                 }
-            } else if let candidates {
+            } else if let candidates = preview?.candidates {
                 WorkspaceFormSection(title: "清理预览", icon: "list.bullet") {
                     Text("\(candidates.count) 份资料 · \(ByteCountFormatter.string(fromByteCount: Int64(clamping: candidates.reduce(0) { $0 + $1.bytes }), countStyle: .file))")
                         .font(.caption).foregroundStyle(WorkspaceAppearance.secondary)
@@ -147,15 +149,24 @@ struct RecoveryMetadataCleanupView: View {
                     }
                 }
             }
+            if let issues = preview?.issues, !issues.isEmpty {
+                WorkspaceFormSection(title: "已保留 \(issues.count) 份异常资料，不参与清理", icon: "exclamationmark.triangle") {
+                    CleanupPathList {
+                        ForEach(issues) { issue in
+                            Text(verbatim: issue.localizedDescription).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
         }
     }
 
     private func inspect() {
         guard !working else { return }
-        working = true; error = nil; done = false
+        working = true; error = nil; done = false; preview = nil
         Task {
-            do { candidates = try await manager.orphanedMetadata() }
-            catch { self.error = error.localizedDescription; candidates = nil }
+            do { preview = try await manager.orphanedMetadata() }
+            catch { self.error = error.localizedDescription }
             working = false
         }
     }
@@ -165,8 +176,8 @@ struct RecoveryMetadataCleanupView: View {
         Task {
             do {
                 try await manager.removeOrphanedMetadata(candidates)
-                self.candidates = []; done = true
-            } catch { self.error = "清理已停止；此前已清理的资料不会恢复。\n\(error.localizedDescription)"; self.candidates = nil }
+                done = true
+            } catch { self.error = "清理已停止；此前已清理的资料不会恢复。\n\(error.localizedDescription)"; preview = nil }
             working = false
         }
     }

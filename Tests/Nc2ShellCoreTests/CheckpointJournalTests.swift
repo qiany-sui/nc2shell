@@ -292,6 +292,28 @@ final class CheckpointJournalTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: log), content)
     }
 
+    func testOrphanCatalogIsolatesDamagedOrUncommittedLogButRejectsLink() throws {
+        let (store, task, cp, log) = try populated()
+        try store.remove(task.id)
+        let original = try Data(contentsOf: log)
+        let candidate = try XCTUnwrap(store.orphanedMetadata().first)
+        for bytes in [Data("broken".utf8), original + Data("unconfirmed".utf8)] {
+            try bytes.write(to: log, options: .atomic)
+            let preview = try store.orphanedCatalog()
+            XCTAssertEqual(preview.issues.map(\.id), [task.id])
+            XCTAssertTrue(preview.candidates.isEmpty)
+            XCTAssertThrowsError(try store.orphanedMetadata())
+            XCTAssertThrowsError(try store.removeOrphanedMetadata(expected: candidate))
+            XCTAssertEqual(try Data(contentsOf: log), bytes)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: cp.fileURL.path))
+        }
+        let other = log.appendingPathExtension("copy")
+        try FileManager.default.moveItem(at: log, to: other)
+        try FileManager.default.createSymbolicLink(at: log, withDestinationURL: other)
+        XCTAssertThrowsError(try store.orphanedCatalog())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.path))
+    }
+
     func testManifestChangedDuringDescriptorRemovalPreservesItsOriginalLog() throws {
         let (store, task) = try fixture()
         let cp = try store.checkpoint(for: task)

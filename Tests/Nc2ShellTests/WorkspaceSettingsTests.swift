@@ -148,13 +148,109 @@ final class WorkspaceSettingsTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: transferStore.fileURL), broken)
     }
 
-    func testSecondWriteFailureRestoresOriginalTerminalBytesOrAbsence() async throws {
+    func testSettingsAndBookmarkWritersRespectIndependentInstanceLocks() async throws {
+        let root = try directory()
+        let terminal = TerminalSettingsStore(fileURL: root.appendingPathComponent("terminal.json"))
+        let transfer = TransferPreferencesStore(fileURL: root.appendingPathComponent("transfer.json"))
+        let bookmarks = RemoteBookmarkStore(fileURL: root.appendingPathComponent("bookmarks.json"))
+        let model = makeTestApp(store: .init(fileURL: root.appendingPathComponent("connections.json")),
+                                settingsStore: terminal, transferSettings: .init(store: transfer))
+        var changed = model.preferences
+        changed.fontSize = 23
+        for file in [terminal.fileURL, transfer.fileURL] {
+            let lock = try StorageFileLock(file.appendingPathExtension("lock"), protecting: "测试")
+            defer { withExtendedLifetime(lock) {} }
+            await assertConfigurationRejected { try await model.saveSettings(terminal: changed, transfer: .init(uploadLimitKiB: 4)) }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: terminal.fileURL.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: transfer.fileURL.path))
+            XCTAssertNotEqual(model.preferences, changed)
+        }
+        try await model.saveSettings(terminal: changed, transfer: .init(uploadLimitKiB: 4))
+        let list = RemoteDirectoryBookmarks(store: bookmarks)
+        let lock = try StorageFileLock(bookmarks.fileURL.appendingPathExtension("lock"), protecting: "测试")
+        defer { withExtendedLifetime(lock) {} }
+        await assertConfigurationRejected { try await list.toggle("/dir", profile: .init(name: "test", host: "example.test")) }
+        XCTAssertTrue(list.bookmarks.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: bookmarks.fileURL.path))
+    }
+
+    func testStartupReconcilesInterruptedSettingsPairAtEveryWriteBoundary() throws {
+        for existing in [true, false] {
+            for written in 0...2 {
+                let root = try directory()
+                let terminal = TerminalSettingsStore(fileURL: root.appendingPathComponent("terminal.json")).configuration
+                let transfer = TransferPreferencesStore(fileURL: root.appendingPathComponent("transfer.json")).configuration
+                let storage = WorkspaceSettingsStorage(terminal: terminal, transfer: transfer)
+                if existing {
+                    try JSONEncoder().encode(TerminalPreferences()).write(to: terminal.url)
+                    try transfer.save(.init(uploadLimitKiB: 7))
+                }
+                let before = try (terminal.read().revision, transfer.read().revision)
+                var draft = TerminalPreferences()
+                draft.fontSize = 25
+                let after = try (terminal.prepared(draft), transfer.prepared(.init(uploadLimitKiB: 21)))
+                try storage.marker.save(.init(before: before, after: after))
+                if written >= 1 { try after.0.restore(replacing: before.0) }
+                if written >= 2 { try after.1.restore(replacing: before.1) }
+                for _ in 0..<2 {
+                    let pair = storage.load()
+                    XCTAssertNil(pair.0.error)
+                    XCTAssertNil(pair.1.error)
+                    XCTAssertEqual(pair.0.revision, written == 2 ? after.0 : before.0)
+                    XCTAssertEqual(pair.1.revision, written == 2 ? after.1 : before.1)
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: storage.marker.url.path))
+                }
+            }
+        }
+    }
+
+    func testUncertainSettingsRecoveryPreservesAllFilesAndBlocksSaving() throws {
+        for fault in ["terminal", "transfer", "marker", "checksum", "link"] {
+            let root = try directory()
+            let terminal = TerminalSettingsStore(fileURL: root.appendingPathComponent("terminal.json")).configuration
+            let transfer = TransferPreferencesStore(fileURL: root.appendingPathComponent("transfer.json")).configuration
+            let storage = WorkspaceSettingsStorage(terminal: terminal, transfer: transfer)
+            let before = try (terminal.save(.init()), transfer.save(.init()))
+            var draft = TerminalPreferences()
+            draft.fontSize = 24
+            let after = try (terminal.prepared(draft), transfer.prepared(.init(uploadLimitKiB: 42)))
+            try storage.marker.save(.init(before: before, after: after))
+            try after.0.restore(replacing: before.0)
+            let url = storage.marker.url
+            switch fault {
+            case "terminal":
+                draft.fontSize = 26
+                try terminal.save(draft)
+            case "transfer": try transfer.save(.init(downloadLimitKiB: 10))
+            case "marker": try Data("broken".utf8).write(to: url)
+            case "checksum":
+                var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+                json.removeValue(forKey: "oldTerminal")
+                try JSONSerialization.data(withJSONObject: json).write(to: url)
+            default:
+                let copy = root.appendingPathComponent("copy")
+                try FileManager.default.moveItem(at: url, to: copy)
+                try FileManager.default.createSymbolicLink(at: url, withDestinationURL: copy)
+            }
+            let files = [terminal.url, transfer.url, url]
+            let bytes = try files.map { try Data(contentsOf: $0) }
+            let pair = storage.load()
+            XCTAssertNotNil(pair.0.error)
+            XCTAssertNil(pair.0.revision)
+            XCTAssertNil(pair.1.revision)
+            let current = try (terminal.read().revision, transfer.read().revision)
+            XCTAssertThrowsError(try storage.save(draft, .init(), replacing: current))
+            XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, bytes)
+        }
+    }
+
+    func testTransferLockFailurePreservesOriginalTerminalBytesOrAbsence() async throws {
         for existing in [true, false] {
             let root = try directory()
             let terminalStore = TerminalSettingsStore(fileURL: root.appendingPathComponent("terminal.json"))
             if existing { try JSONEncoder().encode(TerminalPreferences()).write(to: terminalStore.fileURL) }
             let original = try? Data(contentsOf: terminalStore.fileURL)
-            // 父目录尚不存在时读入为默认值；创建目录后，超长文件名使第二次写入失败。
+            // 父目录尚不存在时读入为默认值，取得第二把锁时才会遇到过长的文件名。
             let blockedParent = root.appendingPathComponent("not-created-yet")
             let transferStore = TransferPreferencesStore(fileURL: blockedParent.appendingPathComponent(String(repeating: "x", count: 300) + ".json"))
             XCTAssertNoThrow(try transferStore.load())
@@ -163,7 +259,8 @@ final class WorkspaceSettingsTests: XCTestCase {
             var changed = model.preferences
             changed.fontSize = 22
             await assertConfigurationRejected { try await model.saveSettings(terminal: changed, transfer: TransferPreferences()) }
-            XCTAssertTrue(FileManager.default.fileExists(atPath: blockedParent.path), "应实际进入第二份设置写入，不能只覆盖预检失败")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: blockedParent.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: terminalStore.fileURL.appendingPathExtension("pending").path))
             XCTAssertEqual(try? Data(contentsOf: terminalStore.fileURL), original)
             XCTAssertEqual(model.preferences, TerminalPreferences())
             XCTAssertEqual(controller.preferences, TransferPreferences())

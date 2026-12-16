@@ -115,7 +115,7 @@ final class TransferCleanupIntegrationTests: XCTestCase {
                 XCTAssertTrue(manager.records.isEmpty)
                 XCTAssertTrue(controller.error?.contains("传输管理") == true)
                 XCTAssertTrue(controller.error?.contains("清理本地恢复资料") == true)
-                let candidates = try await restarted.orphanedMetadata()
+                let candidates = try await restarted.orphanedMetadata().candidates
                 XCTAssertEqual(candidates.map(\.id), [task.id])
                 XCTAssertEqual(candidates.first?.details.count, failingFile == "log" ? 2 : 1)
                 try await restarted.removeOrphanedMetadata(candidates)

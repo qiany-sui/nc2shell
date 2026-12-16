@@ -6,20 +6,21 @@ extension TransferEngine {
         let rootKey = TransferCheckpoint.key(upload: root.upload, source: root.source, requested: root.requested)
         var currentPath = root.target
         do {
-            let items = try checkpoint.metadataItems(for: root)
-            var progress = checkpoint.metadataProgress(for: rootKey) ?? [:]
+            let items = try checkpoint.prepareMetadata(for: rootKey)
+            let progress = checkpoint.metadataProgress(for: rootKey) ?? [:]
             guard var actual = try storage.snapshot(root.target, remote: root.upload, content: true, includePermissions: true),
                   let original = root.result else { throw SFTPError.message("已完成目标不存在。") }
             // 只归一化已有写入意图允许的属性变化，内容/身份/其他字段仍须匹配原结果。
             for item in items { try normalizeMetadataTree(&actual, item: item, progress: progress[item.key]) }
             guard actual == original else { throw SFTPError.message("已完成内容或其属性已变化，不能补写。") }
-            try checkpoint.saveMetadataProgress(progress, for: rootKey)
+            if checkpoint.metadataProgress(for: rootKey) == nil {
+                try checkpoint.recordMetadataChanges([:], for: rootKey)
+            }
             for item in items where progress[item.key] != .complete {
                 currentPath = item.path
                 try transport.waitUntilResumed()
                 try verifyMetadataItem(item, remote: root.upload, progress: progress[item.key])
-                progress[item.key] = .applying
-                try checkpoint.saveMetadataProgress(progress, for: rootKey)
+                try checkpoint.recordMetadataChanges([item.key: .applying], for: rootKey)
                 try writeTransferMetadata(item, remote: root.upload)
                 guard var after = try storage.metadata(item.path, remote: root.upload, includePermissions: true) else {
                     throw SFTPError.message("属性写入后的目标不存在。")
@@ -27,8 +28,7 @@ extension TransferEngine {
                 try normalizeMetadata(&after, item: item, progress: .complete)
                 var expected = item.original; expected.children = nil; expected.digest = nil
                 guard after == expected else { throw SFTPError.message("属性写入后的目标身份或内容大小已变化。") }
-                progress[item.key] = .complete
-                try checkpoint.saveMetadataProgress(progress, for: rootKey)
+                try checkpoint.recordMetadataChanges([item.key: .complete], for: rootKey)
             }
         } catch {
             throw SFTPError.message("内容传输阶段已完成，属性未确认完成：\(currentPath)\n传输目标：\(root.target)\n\(error.localizedDescription)\n本批已停止。恢复会先校验内容再补写属性；若目标权限使内容不可读，需先自行检查权限。")

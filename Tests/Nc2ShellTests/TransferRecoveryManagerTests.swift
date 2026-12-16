@@ -324,6 +324,33 @@ final class TransferRecoveryManagerTests: XCTestCase {
     }
 
     @MainActor
+    func testOrphanPreviewIsolatesCorruptManifestAndSkipsBusyTasks() async throws {
+        let (root, store, _, damaged) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let good = RecoverableTransfer(account: damaged.account, name: "可清理", direction: .upload, roots: damaged.roots)
+        for task in [damaged, good] {
+            try store.register(task)
+            try store.remove(task.id)
+        }
+        let file = store.checkpointURL(for: damaged.id)
+        try Data("broken".utf8).write(to: file)
+        XCTAssertThrowsError(try store.orphanedMetadata())
+        let manager = TransferRecoveryManager(store: store)
+        let active = try manager.register(.init(account: damaged.account, name: "正在传输", direction: .upload, roots: damaged.roots))
+        try await active.ready()
+        let preview = try await manager.orphanedMetadata()
+        XCTAssertEqual(preview.issues.map(\.id), [damaged.id])
+        XCTAssertEqual(preview.issues.first?.path, file.path)
+        let candidates = preview.candidates
+        XCTAssertEqual(candidates.map(\.id), [good.id])
+        try await manager.removeOrphanedMetadata(candidates)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.checkpointURL(for: good.id).path))
+        XCTAssertEqual(try Data(contentsOf: file), Data("broken".utf8))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.checkpointURL(for: active.record.id).path))
+        await manager.finish(active, completed: false)
+    }
+
+    @MainActor
     func testIndependentManagersCannotResumeRemoveOrAbandonAnActiveTask() async throws {
         let (root, store, profile, record) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -431,6 +458,27 @@ final class TransferRecoveryManagerTests: XCTestCase {
         XCTAssertEqual(manager.activeIDs.count, 6)
         await assertRejected { try await c.ready() }
         for ticket in [a, b, acquired, d, e, f] { await manager.finish(ticket, completed: false) }
+        XCTAssertTrue(manager.activeIDs.isEmpty)
+    }
+
+    @MainActor
+    func testLargeAdjacentBurstPublishesBoundedGroupsInOrder() async throws {
+        let (root, store, _, record) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = TransferRecoveryManager(store: store)
+        await manager.waitForUpdates()
+        var sizes: [Int] = []
+        let observation = manager.$records.dropFirst().sink { sizes.append($0.count) }
+        defer { observation.cancel() }
+        let tickets = try (0..<70).map { index in
+            try manager.register(.init(account: record.account, name: "item-\(index)", direction: .upload,
+                                       roots: record.roots, createdAt: Date(timeIntervalSince1970: Double(index))))
+        }
+        for ticket in tickets { try await ticket.ready() }
+        XCTAssertEqual(sizes, [32, 64, 70])
+        XCTAssertEqual(manager.records, tickets.map(\.record))
+        XCTAssertEqual(manager.records, try store.load())
+        for ticket in tickets { await manager.finish(ticket, completed: false) }
         XCTAssertTrue(manager.activeIDs.isEmpty)
     }
 

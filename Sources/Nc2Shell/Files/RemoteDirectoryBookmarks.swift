@@ -37,7 +37,7 @@ final class RemoteDirectoryBookmarks: ObservableObject {
             updated.append(RemoteDirectoryBookmark(path: path, profile: profile))
         }
         self.revision = try await ConfigurationIO.perform { [file, updated] in
-            try file.save(updated, replacing: revision)
+            try file.saveLocked(updated, replacing: revision)
         }
         bookmarks = updated
     }

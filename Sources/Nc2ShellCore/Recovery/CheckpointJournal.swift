@@ -89,13 +89,10 @@ extension TransferCheckpoint {
                 guard document.attributes?.isEnabled == true, document.records[path: root]?.phase == .complete else {
                     throw Journal.invalid
                 }
-                if document.metadataProgress == nil { document.metadataProgress = [:] }
-                var progress = document.metadataProgress?[path: root] ?? [:]
-                for (key, step) in changes {
-                    guard progress[key] != .complete || step == .complete else { throw Journal.invalid }
-                    progress[key] = step
+                for (key, step) in changes where step != .complete {
+                    guard document.metadataProgress?[path: root]?[key] != .complete else { throw Journal.invalid }
                 }
-                document.metadataProgress?[root] = progress
+                document.mergeMetadata(changes, for: root)
             case .cleanup(let plan):
                 guard plan.taskID == taskID else { throw Journal.invalid }
                 document.version = document.attributes == nil ? 2 : 3
@@ -120,7 +117,11 @@ extension TransferCheckpoint {
             let change: Change
         }
 
-        static let invalid = ProfileError("检查点日志的归属、顺序或内容无效，已保留现场。")
+        struct InvalidContent: LocalizedError {
+            let reason: String
+            var errorDescription: String? { reason }
+        }
+        static let invalid = InvalidContent(reason: "检查点日志的归属、顺序或内容无效，已保留现场。")
         private var head: Manifest
         private var prefix = SHA256()
         private var revision: CheckpointFile.Revision?
@@ -138,7 +139,7 @@ extension TransferCheckpoint {
 
         func committedLog() throws -> CheckpointFile {
             guard head.length > 0, let revision, !extraBytes else {
-                throw ProfileError("检查点日志含未确认的数据，已保留原件：\(logURL.path)")
+                throw InvalidContent(reason: "检查点日志含未确认的数据，已保留原件：\(logURL.path)")
             }
             return CheckpointFile(url: logURL, revision: revision, digest: Data(prefix.finalize()))
         }

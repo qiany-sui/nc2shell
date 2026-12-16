@@ -58,5 +58,5 @@ public struct RemoteBookmarkStore {
     }
 
     public func load() throws -> [RemoteDirectoryBookmark] { try configuration.read().value }
-    public func save(_ bookmarks: [RemoteDirectoryBookmark]) throws { try configuration.save(bookmarks) }
+    public func save(_ bookmarks: [RemoteDirectoryBookmark]) throws { try configuration.saveLocked(bookmarks) }
 }

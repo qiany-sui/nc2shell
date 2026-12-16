@@ -173,7 +173,7 @@ struct TerminalSettingsStore {
     }
 
     func load() throws -> TerminalPreferences { try configuration.read().value }
-    func save(_ preferences: TerminalPreferences) throws { try configuration.save(preferences) }
+    func save(_ preferences: TerminalPreferences) throws { try configuration.saveLocked(preferences) }
 }
 
 struct TerminalSettingsView: View {

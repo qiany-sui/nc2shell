@@ -145,6 +145,8 @@ final class TransferRecoveryManager: ObservableObject {
             collecting = (group, work)
         }
         group.entries.append((record, token))
+        // 限制首项等待的登记数量。组内仍整组复核，下一组按原提交顺序衔接。
+        if group.entries.count >= 32 { collecting = nil }
         let preparation = Task {
             try await work.value
             if let failure = group.failures[record.id] { throw failure }
@@ -270,9 +272,11 @@ final class TransferRecoveryManager: ObservableObject {
         try await remove(record)
     }
 
-    func orphanedMetadata() async throws -> [RecoveryMetadataCandidate] {
+    func orphanedMetadata() async throws -> TransferRecoveryStore.MetadataPreview {
         await waitForUpdates()
-        return try await perform { try $0.orphanedMetadata() }.filter { issues[$0.id] == nil }
+        var preview = try await perform { try $0.orphanedCatalog() }
+        preview.candidates.removeAll { issues[$0.id] != nil || leases[$0.id] != nil }
+        return preview
     }
 
     func removeOrphanedMetadata(_ candidates: [RecoveryMetadataCandidate]) async throws {

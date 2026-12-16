@@ -49,5 +49,5 @@ public struct TransferPreferencesStore {
     }
 
     public func load() throws -> TransferPreferences { try configuration.read().value }
-    public func save(_ preferences: TransferPreferences) throws { try configuration.save(preferences) }
+    public func save(_ preferences: TransferPreferences) throws { try configuration.saveLocked(preferences) }
 }

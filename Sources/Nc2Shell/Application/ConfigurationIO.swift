@@ -22,9 +22,10 @@ struct LoadedConfiguration<Value: Codable> {
     let revision: ConfigurationRevision?
     let error: String?
 
-    init(_ file: ConfigurationFile<Value>) {
+    init(_ file: ConfigurationFile<Value>, failure: Error? = nil) {
         self.file = file
         do {
+            if let failure { throw failure }
             let snapshot = try file.read()
             value = snapshot.value
             revision = snapshot.revision

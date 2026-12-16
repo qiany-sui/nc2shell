@@ -13,6 +13,7 @@ public final class TransferCheckpoint: @unchecked Sendable {
     private var journal: Journal?
     package private(set) var retainedLog: URL?
     private var requestedAttributes: TransferAttributeOptions?
+    private var metadataKeys: (root: String, allowed: Set<String>)?
 
     struct Snapshot: Codable, Equatable {
         var directory: Bool
@@ -116,6 +117,11 @@ public final class TransferCheckpoint: @unchecked Sendable {
         var cleanupPlan: TransferCleanupPlan?
         var attributes: TransferAttributeOptions?
         var metadataProgress: [String: [String: MetadataProgress]]?
+
+        mutating func mergeMetadata(_ changes: [String: MetadataProgress], for root: String) {
+            if metadataProgress == nil { metadataProgress = [:] }
+            metadataProgress?[root, default: [:]].merge(changes) { _, step in step }
+        }
     }
 
     public init(fileURL: URL, attributes: TransferAttributeOptions? = nil,
@@ -176,6 +182,7 @@ public final class TransferCheckpoint: @unchecked Sendable {
     }
 
     func end() {
+        metadataKeys = nil
         fileLock = nil
         lock.unlock()
     }
@@ -189,18 +196,37 @@ public final class TransferCheckpoint: @unchecked Sendable {
     }
     func metadataProgress(for root: String) -> [String: MetadataProgress]? { document.metadataProgress?[path: root] }
 
-    func saveMetadataProgress(_ progress: [String: MetadataProgress], for root: String) throws {
-        guard attributes.isEnabled, let record = record(root) else { throw SFTPError.message("缺少属性处理的根记录。") }
-        let allowed = Set(try metadataItems(for: record).map(\.key))
-        guard progress.keys.allSatisfy(allowed.containsPath),
-              (metadataProgress(for: root) ?? [:]).allSatisfy({ progress[$0.key] != nil && ($0.value != .complete || progress[$0.key] == .complete) }) else {
+    func prepareMetadata(for root: String) throws -> [MetadataItem] {
+        metadataKeys = nil
+        guard fileLock != nil, let record = record(root) else { throw SFTPError.message("缺少属性处理的根记录。") }
+        let items = try metadataItems(for: record)
+        let allowed = Set(items.map(\.key))
+        guard (metadataProgress(for: root) ?? [:]).keys.allSatisfy(allowed.containsPath) else {
             throw SFTPError.message("属性处理状态无效或不属于此传输。")
         }
-        var updated = document
-        if updated.metadataProgress == nil { updated.metadataProgress = [:] }
-        updated.metadataProgress?[root] = progress
-        let previous = metadataProgress(for: root)
-        try persist(updated, change: .metadata(root, progress.filter { previous?[$0.key] != $0.value }))
+        // 只在本次持锁、内容记录未变的范围内复用。重新打开检查点时仍核验整棵树。
+        metadataKeys = (root, allowed)
+        return items
+    }
+
+    func recordMetadataChanges(_ changes: [String: MetadataProgress], for root: String) throws {
+        guard let metadataKeys, metadataKeys.root.utf8.elementsEqual(root.utf8),
+              changes.keys.allSatisfy(metadataKeys.allowed.containsPath),
+              changes.allSatisfy({ $0.value == .complete || metadataProgress(for: root)?[$0.key] != .complete }) else {
+            throw SFTPError.message("属性处理状态无效或不属于此传输。")
+        }
+        if journal != nil {
+            try writeJournal(.metadata(root, changes)) {
+                var snapshot = document
+                snapshot.mergeMetadata(changes, for: root)
+                return snapshot
+            }
+            document.mergeMetadata(changes, for: root)
+        } else {
+            var updated = document
+            updated.mergeMetadata(changes, for: root)
+            try persist(updated)
+        }
     }
 
     func markCleanupStarted(_ plan: TransferCleanupPlan) throws {
@@ -331,6 +357,7 @@ public final class TransferCheckpoint: @unchecked Sendable {
     }
 
     func save(_ record: Record, key: String) throws {
+        metadataKeys = nil
         guard document.records[key] == nil || document.records[path: key] != nil else {
             throw SFTPError.message("检查点中存在不同字节拼写的同形路径，不能覆盖原记录。")
         }

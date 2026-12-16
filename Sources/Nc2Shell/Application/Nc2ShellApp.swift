@@ -17,9 +17,10 @@ struct Nc2ShellApp: App {
     @MainActor
     private func load() async {
         let (connections, settings, bookmarks, transfers, recovery) = await ConfigurationIO.read {
-            (ConnectionSnapshot.read(.standard), LoadedConfiguration(TerminalSettingsStore.standard.configuration),
-             LoadedConfiguration(RemoteBookmarkStore.standard.configuration), LoadedConfiguration(TransferPreferencesStore.standard.configuration),
-             TransferRecoveryStore.standard)
+            let settings = WorkspaceSettingsStorage(terminal: TerminalSettingsStore.standard.configuration,
+                                                    transfer: TransferPreferencesStore.standard.configuration).load()
+            return (ConnectionSnapshot.read(.standard), settings.0,
+                    LoadedConfiguration(RemoteBookmarkStore.standard.configuration), settings.1, TransferRecoveryStore.standard)
         }
         guard !Task.isCancelled, model == nil else { return }
         let environment = SessionEnvironment(credentials: CredentialManager(keychain: KeychainCredentials()),

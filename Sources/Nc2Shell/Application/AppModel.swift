@@ -244,20 +244,10 @@ final class AppModel: ObservableObject {
         let revisions: (ConfigurationRevision, ConfigurationRevision)
         do {
             revisions = try await ConfigurationIO.perform { [settingsFile, transferFile = transferSettings.file] in
-                try transferRevision.requireUnchanged()
-                let saved = try settingsFile.save(terminal, replacing: settingsRevision)
-                do { return (saved, try transferFile.save(transfer, replacing: transferRevision)) }
-                catch {
-                    let saveError = error
-                    // 仅回退自己的写入，保留其他实例在此期间提交的更新。
-                    do { try settingsRevision.restore(replacing: saved) }
-                    catch {
-                        throw SettingsRollbackFailure(message: "\(saveError.localizedDescription)\n终端设置未能恢复，请检查设置文件后重启应用：\(settingsFile.url.path)\n\(error.localizedDescription)")
-                    }
-                    throw saveError
-                }
+                try WorkspaceSettingsStorage(terminal: settingsFile, transfer: transferFile)
+                    .save(terminal, transfer, replacing: (settingsRevision, transferRevision))
             }
-        } catch let failure as SettingsRollbackFailure {
+        } catch let failure as WorkspaceSettingsStorage.Unresolved {
             settingsError = failure.message
             self.settingsRevision = nil
             throw ProfileError(failure.message)
@@ -267,8 +257,6 @@ final class AppModel: ObservableObject {
         sessions.forEach { $0.adapter.applyPreferences(terminal) }
         transferSettings.applyPreferences(transfer, revision: revisions.1)
     }
-
-    private struct SettingsRollbackFailure: Error { let message: String }
 
     func perform(_ action: TerminalAction) {
         switch action {
