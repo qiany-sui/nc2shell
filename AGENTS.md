@@ -76,8 +76,7 @@
 - 完整验收在下列命令末尾单独加 `--require-complete`，核对签名及每项 XCTest 结果。判定逻辑用 `rtk proxy work/ssh-test-venv/bin/python scripts/test-integration-smoke.py` 验证。恢复资料改动另用 `rtk proxy python3 scripts/test-recovery.py` 验证独立进程的中断和写入边界，只在临时副本注入故障。
 
 ```bash
-rtk proxy env \
-  NC2SHELL_TEST_ASKPASS_EXECUTABLE="$PWD/dist/Nc2Shell.app/Contents/MacOS/Nc2Shell" \
+rtk proxy bash scripts/build-app.sh --with-app env \
   NC2SHELL_TEST_FISH="$PWD/work/shell-test-tools/opt/fish/bin/fish" \
   NC2SHELL_TEST_TMUX="$PWD/work/shell-test-tools/opt/tmux/bin/tmux" \
   NC2SHELL_TEST_TERMINFO="$PWD/work/shell-test-tools/opt/ncurses/share/terminfo" \
@@ -88,9 +87,11 @@ UI 验收使用当前环境的 CUA、隔离配置、真实 TerminalView 与原�
 
 ## 打包、安装与产物
 
-- `rtk proxy bash scripts/build-app.sh` 只生成 `dist/Nc2Shell.app`。版本唯一来源为脚本的 Bundle 字段，界面从 Bundle 读取。`rtk proxy python3 scripts/test-build-app.py` 在临时目录验证打包、版本格式、签名与许可证。发布还需核对真实产物的 arm64、版本、严格签名和资源。当前为本机 ad-hoc 签名，未公证。
-- 正式安装位置是 `/Applications/Nc2Shell.app`。构建不等于安装。更新前检查活动会话和传输，先正常退出再替换，涉及中断先由 Nc 决定。核对安装内容、启动版本及应用关联。文档和清理不升版本、不重装，不额外生成 ZIP、DMG、PKG。
-- 保留当前应用、源码、测试、图标、测试依赖和可追溯记录。交付后清理本次临时 QA 应用、一次性夹具、旧 `.build/app-package-*` 及无用中间产物。先核对来源、精确路径、依赖、进程和回环监听，优先移入废纸篓并保留清单，不清空废纸篓。异常退出后实际检查残留。
+- `rtk proxy bash scripts/build-app.sh` 复用项目 SwiftPM 依赖和增量结果。打包、解包和 QA 验证使用本次任务独立的 `.noindex` 临时目录，结束后回收。ZIP 解包后复核签名和内容，再原子发布为单份 `dist/Nc2Shell.zip`。版本唯一来源为 `scripts/app_bundle.py` 的 Bundle 字段。只有正式安装可长期保留裸 `.app`，留存的交付和回滚备份使用带版本和构建号的已验证 ZIP。
+- `--with-app` 为后续命令提供临时签名应用及 `NC2SHELL_TEST_ASKPASS_EXECUTABLE`，命令结束后回收暂存。隔离安装以 `--test-root` 指定由测试负责回收的临时目录。`rtk proxy python3 -B scripts/test-build-app.py` 验证连续打包和安装、签名、版本、许可证、备份及回滚。发布还需核对真实产物的 arm64、版本、严格签名和资源。当前为本机 ad-hoc 签名，未公证。
+- 通过 `rtk proxy python3 -B scripts/install-app.py` 安装到 `/Applications/Nc2Shell.app`。更新前核对活动会话和传输并正常退出，涉及中断先由 Nc 决定。旧版保存为 `~/Library/Application Support/Nc2Shell Install Backups/` 下的已验证 ZIP，同卷替换后复核签名和系统启动路径。只有正式位置可登记到 Launch Services。替换后校验失败时恢复旧应用，结果不明时保留现场和备份。保留应用用户资料及独立数据备份。
+- `rtk proxy python3 -B scripts/clean-build.py` 预览可清理的旧版打包产物和脚本字节码。Nc 确认后，以 `--apply` 指定路径。Spotlight 仍可能收录废纸篓里的裸 `.app`，含应用的项目先附加 `.noindex` 后缀并用 `mdimport -i` 刷新该具体路径，再移入废纸篓。恢复时去掉该后缀。异常退出后核对临时应用、进程和回环监听。保留正式安装、源码、测试依赖、在用增量缓存、发布包、安装备份、验收记录和资料。废纸篓里的其他项目由 Nc 管理。
+- 发布、安装和清理验收时核对本次输出及暂存路径，并按 Bundle ID `com.nc2oding.Nc2Shell` 复查 Spotlight、Launch Services 注册和默认启动路径。应用查询和默认启动路径都应只指向 `/Applications/Nc2Shell.app`。仍命中旧副本时，仅对已核实的旧路径做单项索引刷新或注销，保持系统索引启用。
 
 ## Git 与协作
 

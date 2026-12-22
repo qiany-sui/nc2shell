@@ -33,27 +33,33 @@
 
 ### 从源码生成应用
 
-取得源码后，在项目根目录运行：
+取得源码后，在项目根目录执行构建。
 
 ```bash
 bash scripts/build-app.sh
 ```
 
-脚本会构建 release 二进制、打包图标和依赖资源，并执行本机 ad-hoc 签名与签名校验。版本号和构建号由 [打包脚本](scripts/build-app.sh) 写入应用 Bundle，窗口从 Bundle 读取版本号。构建完成后可以在下列位置找到应用。
+脚本复用 `.build/` 中的增量编译结果和依赖，在临时目录打包图标和资源，执行本机 ad-hoc 签名。ZIP 解包校验通过后发布到 `dist/Nc2Shell.zip`，每次构建更新这一个文件。要长期保存某次交付，可留存带版本和构建号的 ZIP。[应用打包脚本](scripts/app_bundle.py)
 
-```text
-dist/Nc2Shell.app
-```
+### 安装与更新
 
-可以直接打开构建产物：
+先结束活动会话和传输、正常退出 Nc2Shell，再运行安装命令。
 
 ```bash
-open dist/Nc2Shell.app
+python3 -B scripts/install-app.py
 ```
 
-需要长期使用时，在 Finder 中将 `dist/Nc2Shell.app` 拖入“应用程序”目录。替换已有版本前，先结束或妥善保存远程任务、等待传输停止，并退出旧应用。
+安装脚本检查应用签名和版本，将已安装的旧版压缩为 ZIP，解包验证后再同卷替换。它核对安装后的应用和系统启动路径，发现错误时尝试恢复旧版。版本相同且内容逐文件一致时复用现有安装。安装完成后可在“应用程序”中打开 Nc2Shell。连接、设置和恢复资料仍保存在原有位置。
 
-构建脚本只生成 `.app`，不会自动安装，也不生成 ZIP、DMG 或 PKG。当前没有自动更新功能，更新时需要重新构建并替换应用。由于尚未公证，在其他 Mac 上分发和启动可能受到系统安全策略限制。
+旧版 ZIP 保存在 `~/Library/Application Support/Nc2Shell Install Backups/`。需要恢复时，把选定 ZIP 的完整路径传给同一个安装脚本。当前应用使用本机 ad-hoc 签名，在其他 Mac 上分发和启动受系统安全策略限制。
+
+### 清理旧构建产物
+
+```bash
+python3 -B scripts/clean-build.py
+```
+
+预览会列出已核实的旧版打包输出、打包暂存及脚本字节码。核对清单后，用 `--apply` 加上所选项目相对路径，将这些项目移入用户废纸篓。含应用的项目移入前会加上 `.noindex`，恢复时可去掉末尾的这一段后缀。开发构建依赖、验收记录、发布 ZIP 和安装备份继续保留。
 
 ## 使用方法
 
@@ -189,10 +195,10 @@ bash scripts/swift.sh test
 
 没有隔离 SSH 夹具或可选 Shell 工具时，相应集成测试会明确跳过，不能将跳过项记为通过。
 
-打包回归测试在临时目录运行实际打包脚本，替代 Swift 编译阶段，核对 Bundle 版本格式、项目和第三方许可证，并使用本机 `codesign` 完成签名检查。
+打包和安装回归在临时目录执行，覆盖连续打包、签名与许可证、安装备份及替换后回滚。日常调试可通过 `bash scripts/swift.sh run Nc2Shell` 使用增量构建。
 
 ```bash
-python3 scripts/test-build-app.py
+python3 -B scripts/test-build-app.py
 ```
 
 运行 `python3 scripts/test-recovery.py` 可在临时目录内验证跨进程锁、日志短写、空间不足、进程中断及清理重试。脚本仅在临时编译副本注入故障，不连接服务器。旧格式兼容和多次日志换代由 `CheckpointJournalTests` 覆盖。
@@ -208,14 +214,14 @@ python3 -m venv work/ssh-test-venv
 work/ssh-test-venv/bin/python -m pip install paramiko
 ```
 
-先按上面的构建步骤生成已签名应用，再运行：
+用打包脚本为回环测试提供一份临时签名应用。
 
 ```bash
-NC2SHELL_TEST_ASKPASS_EXECUTABLE="$PWD/dist/Nc2Shell.app/Contents/MacOS/Nc2Shell" \
+bash scripts/build-app.sh --with-app \
   work/ssh-test-venv/bin/python scripts/integration-smoke.py
 ```
 
-可在命令末尾追加 `--filter 'SessionTests|RemoteDirectoryBookmarkTests'` 来选择用例。Fish/tmux 测试还需要通过 `NC2SHELL_TEST_FISH`、`NC2SHELL_TEST_TMUX` 指定可执行文件；使用独立 terminfo 时设置 `NC2SHELL_TEST_TERMINFO`。这些可选工具及本机验证记录不随源码发布，未提供时相关用例会跳过。
+可在命令末尾追加 `--filter 'SessionTests|RemoteDirectoryBookmarkTests'` 来选择用例。Fish/tmux 测试通过 `NC2SHELL_TEST_FISH` 和 `NC2SHELL_TEST_TMUX` 指定可执行文件，使用独立 terminfo 时设置 `NC2SHELL_TEST_TERMINFO`。这些可选工具及本机验证记录不随源码发布，未提供时相关用例会跳过。
 
 完整验收时，指定已签名的应用、Fish 和 tmux 后，单独追加 `--require-complete`。脚本会检查应用签名，逐项核对 SwiftPM 发现的 XCTest 与实际结果。缺项、重复、跳过和失败都返回非零状态。可运行 `work/ssh-test-venv/bin/python scripts/test-integration-smoke.py` 离线验证判定逻辑。
 
@@ -229,7 +235,7 @@ NC2SHELL_TEST_ASKPASS_EXECUTABLE="$PWD/dist/Nc2Shell.app/Contents/MacOS/Nc2Shell
 | [Nc2ShellCore](Sources/Nc2ShellCore/) | `Connections`、`Settings` 管理账户和配置。`SSH`、`Shell`、`SFTP` 提供连接与远端操作。`Transfers` 执行传输，`Recovery` 负责恢复存储与校验 |
 | `Sources/Nc2ShellAuthSupport/` | askpass 身份校验所需的系统认证支持 |
 | `Tests/` | 核心逻辑及会话、窗口、SSH/SFTP 集成测试 |
-| `scripts/` | SwiftPM 包装、应用打包和回环测试服务 |
+| `scripts/` | SwiftPM 包装、应用打包、安装、清理和回环测试服务 |
 | `Assets/` | 应用图标源图及 ICNS |
 
 普通上传、下载与 Finder 拖出共用 [传输调度器](Sources/Nc2Shell/Transfers/TransferScheduler.swift)。调度器在文件操作开始前确认任务登记和路径预约。Core 的 [SFTPClient](Sources/Nc2ShellCore/SFTP/SFTPClient.swift) 将不同的上传下载入口交给同一套 [传输引擎](Sources/Nc2ShellCore/Transfers/TransferEngine.swift)，统一执行冲突选择、暂存校验和安装。任务中断后，[恢复管理器](Sources/Nc2Shell/Transfers/TransferRecoveryManager.swift) 负责重新核对原记录，等待用户手动续传。
