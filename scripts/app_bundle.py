@@ -125,6 +125,7 @@ def build_app(binary_dir, command):
             "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "0.12.31", "CFBundleVersion": "50",
             "CFBundleIconFile": "AppIcon.icns", "LSMinimumSystemVersion": "14.0",
             "NSPrincipalClass": "NSApplication", "NSHighResolutionCapable": True,
+            "NSLocalNetworkUsageDescription": "Nc2Shell 需要访问本地网络，以便连接局域网内的 SSH 服务器并进行文件传输。",
         }
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         subprocess.run(["/usr/bin/codesign", "--force", "--deep", "--sign", "-", app], check=True)

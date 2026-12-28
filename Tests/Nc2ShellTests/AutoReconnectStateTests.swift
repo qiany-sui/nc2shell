@@ -24,9 +24,9 @@ final class AutoReconnectStateTests: XCTestCase {
         """
         for header in ["OpenSSH_9.9p2, LibreSSL 3.3.6", "debug1: OpenSSH_10.0p1, OpenSSL", "OpenSSH_8.9p1"] {
             let output = "\(header)\r\n\(settings)\n"
-            XCTAssertNoThrow(try SSHReconnectPreflight.validate(output: output))
+            XCTAssertEqual(try SSHReconnectPreflight.validate(output: output), "fixture.test")
             XCTAssertNoThrow(try SSHReconnectPreflight.validate(output: output + "proxycommand none\n"))
-            for unsafe in ["ProxyJump jump.test", "proxycommand\t/usr/bin/false", "proxyjump", "debug2: checking match for 'exec'",
+            for unsafe in ["hostname 192.0.2.2", "ProxyJump jump.test", "proxycommand\t/usr/bin/false", "proxyjump", "debug2: checking match for 'exec'",
                            "debug3: /config line 3: Match final", "debug1: match found"] {
                 XCTAssertThrowsError(try SSHReconnectPreflight.validate(output: output + unsafe))
             }

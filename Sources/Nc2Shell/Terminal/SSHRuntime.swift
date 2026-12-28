@@ -17,11 +17,13 @@ final class SSHRuntime: ObservableObject {
     private var controlDirectory: URL?
     private var connectionTimer: Timer?
     private var terminationTimer: Timer?
-    private var finishingLog: Task<Void, Never>?
+    private var finishingTermination: Task<Void, Never>?
+    private var startupDiagnostic = SSHStartupDiagnostic()
     private var processDelegate: SessionProcessDelegate?
     private var lastOutputAt = ProcessInfo.processInfo.systemUptime
     private var processExitReceived = false
     private let outputHasEnded: (LocalProcess) -> Bool
+    private let localNetworkDenied: (String, Int) async -> Bool
     private let argumentBuilder: (ConnectionProfile, String) throws -> [String]
     private let askpassExecutable: URL
     var authentication: AccountAuthentication
@@ -40,13 +42,15 @@ final class SSHRuntime: ObservableObject {
 
     init(profile: ConnectionProfile, authentication: AccountAuthentication, adapter: TerminalAdapter,
          follower: DirectoryFollower, outputHasEnded: @escaping (LocalProcess) -> Bool,
-         askpassExecutable: URL?, argumentBuilder: @escaping (ConnectionProfile, String) throws -> [String]) {
+         askpassExecutable: URL?, localNetworkDenied: @escaping (String, Int) async -> Bool,
+         argumentBuilder: @escaping (ConnectionProfile, String) throws -> [String]) {
         self.profile = profile
         self.authentication = authentication
         self.adapter = adapter
         self.follower = follower
         self.argumentBuilder = argumentBuilder
         self.outputHasEnded = outputHasEnded
+        self.localNetworkDenied = localNetworkDenied
         self.askpassExecutable = askpassExecutable ?? Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
     }
 
@@ -103,7 +107,7 @@ final class SSHRuntime: ObservableObject {
             if environment["LANG"] == nil { environment["LANG"] = "en_US.UTF-8" }
             environment.removeValue(forKey: SSHAskpass.environmentKey)
             if let passwordBroker {
-                environment["SSH_ASKPASS"] = askpassExecutable.path
+                environment["SSH_ASKPASS"] = passwordBroker.executable
                 environment["SSH_ASKPASS_REQUIRE"] = "force"
                 environment[SSHAskpass.environmentKey] = passwordBroker.socketPath
             } else if automatic {
@@ -122,6 +126,7 @@ final class SSHRuntime: ObservableObject {
                     guard let self, self.state == .connecting, self.controlPath == controlPath else { return }
                     if FileManager.default.fileExists(atPath: controlPath) {
                         self.authenticatedProcess = true
+                        self.startupDiagnostic = SSHStartupDiagnostic()
                         self.state = .connected
                         self.statusText = "已连接"
                         self.passwordBroker?.stop()
@@ -143,8 +148,8 @@ final class SSHRuntime: ObservableObject {
     }
 
     func disconnect() {
-        // 等待日志落盘时子进程已回收。只取消可能的重连，不中止日志写入或再次操作旧 PID。
-        if let finishingLog { finishingLog.cancel(); return }
+        // 等待日志落盘或路径检查时子进程已回收，不中止日志写入或再次操作旧 PID。
+        if let finishingTermination { finishingTermination.cancel(); return }
         adapter.stopLogging()
         if state == .reconnecting {
             reconnectTimer?.invalidate(); reconnectTimer = nil; reconnectGeneration = UUID()
@@ -209,32 +214,46 @@ final class SSHRuntime: ObservableObject {
     }
 
     private func finishTermination(_ source: LocalProcess, exitCode: Int32?, requested: Bool, incompleteOutput: Bool = false) {
-        guard process === source, finishingLog == nil else { return }
+        guard process === source, finishingTermination == nil else { return }
         if incompleteOutput { adapter.reportIncompleteOutput() }
+        let startupFailed = !authenticatedProcess && !requested && !incompleteOutput && Self.normalExitCode(exitCode) == 255
+        let diagnosis = startupFailed ? startupDiagnostic.failure(for: profile) : nil
+        startupDiagnostic = SSHStartupDiagnostic()
         // 先断开委托，迟到回调不能进入重连后的终端；释放 IO 时绝不再次 kill 已回收的 PID。
         processDelegate = nil
         if requested || incompleteOutput { process = nil }
         cleanup()
-        if let drain = adapter.pendingLogClose {
-            statusText = "正在完成日志写入…"
-            finishingLog = Task { [weak self] in
-                await drain.value
+        let drain = adapter.pendingLogClose
+        if drain != nil || diagnosis?.checkPath == true {
+            statusText = drain != nil ? "正在完成日志写入…" : "正在检查网络访问…"
+            finishingTermination = Task { [weak self, profile, localNetworkDenied] in
+                await drain?.value
+                var failure = diagnosis?.issue
+                if diagnosis?.checkPath == true, !Task.isCancelled, await localNetworkDenied(profile.host, profile.port) {
+                    failure = .localNetworkDenied
+                }
                 guard let self else { return }
-                self.finishingLog = nil
-                self.publishTermination(exitCode, requested: requested || Task.isCancelled, incompleteOutput: incompleteOutput)
+                self.finishingTermination = nil
+                self.publishTermination(exitCode, requested: requested || Task.isCancelled, incompleteOutput: incompleteOutput, failure: failure)
             }
         } else {
-            publishTermination(exitCode, requested: requested, incompleteOutput: incompleteOutput)
+            publishTermination(exitCode, requested: requested, incompleteOutput: incompleteOutput, failure: diagnosis?.issue)
         }
     }
 
-    private func publishTermination(_ exitCode: Int32?, requested: Bool, incompleteOutput: Bool) {
+    private func publishTermination(_ exitCode: Int32?, requested: Bool, incompleteOutput: Bool, failure: SSHConnectionFailure?) {
         let shouldReconnect = profile.autoReconnect && authenticatedProcess && !automaticReconnectUsed
             && !requested && !incompleteOutput && Self.normalExitCode(exitCode) == 255
         state = !incompleteOutput && (requested || exitCode == 0) ? .disconnected : .failed
-        statusText = incompleteOutput ? "连接已结束，但末尾输出未能确认完整" : state == .disconnected ? "已断开" : "连接结束 · 请查看终端中的错误提示"
-        if state == .failed, usingProvidedPassword, !incompleteOutput {
-            statusText += "；预填密码最多尝试一次，可更新密码或手动认证重连"
+        if incompleteOutput {
+            statusText = "连接已结束，但末尾输出未能确认完整"
+        } else if state == .disconnected {
+            statusText = "已断开"
+        } else {
+            statusText = failure?.message ?? "连接结束 · 请查看终端中的错误提示"
+            if failure == .authentication, usingProvidedPassword {
+                statusText += "预填密码最多尝试一次，可更新密码或手动认证重连。"
+            }
         }
         if shouldReconnect {
             automaticReconnectUsed = true
@@ -271,9 +290,14 @@ final class SSHRuntime: ObservableObject {
                 let arguments = try SSHCommand.sessionArguments(profile: profile, controlPath: "/tmp/nc2-configuration-check",
                                                                  automatic: true, usingPassword: requestedRememberedPassword && authentication.source.isAutomatic,
                                                                  builder: argumentBuilder)
-                try await check.run(arguments: arguments)
+                let host = try await check.run(arguments: arguments)
                 guard state == .reconnecting, reconnectGeneration == generation else { return }
                 reconnectPreflight = nil
+                // 只检查已排除代理和 Match 的有效目标，授权后由用户手动重新连接。
+                if await localNetworkDenied(host, profile.port) {
+                    throw ProfileError(SSHConnectionFailure.localNetworkDenied.message)
+                }
+                guard state == .reconnecting, reconnectGeneration == generation else { return }
                 statusText = "正在恢复终端历史…"
                 let restored = try await adapter.prepareReconnect()
                 guard state == .reconnecting, reconnectGeneration == generation else { return }
@@ -290,6 +314,7 @@ final class SSHRuntime: ObservableObject {
 
     func dataReceived(slice: ArraySlice<UInt8>) {
         lastOutputAt = ProcessInfo.processInfo.systemUptime
+        if !authenticatedProcess { startupDiagnostic.append(slice) }
         adapter.receive(slice)
     }
 

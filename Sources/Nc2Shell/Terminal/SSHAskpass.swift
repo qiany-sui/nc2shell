@@ -66,7 +66,7 @@ final class SSHPasswordBroker {
     private let profile: ConnectionProfile
     private let source: PasswordSource
     private let allowsInteractivePrompts: Bool
-    private let executable: String
+    let executable: String
     private let executableHash: Data
     private let lock = NSLock()
     private let ready = DispatchSemaphore(value: 0)
@@ -81,12 +81,15 @@ final class SSHPasswordBroker {
         self.profile = profile
         self.source = source
         self.allowsInteractivePrompts = allowsInteractivePrompts
-        self.executable = executable.resolvingSymlinksInPath().path
+        // Foundation 可能保留 /var 别名，而 proc_pidpath 返回 /private/var。签名、启动和核验使用同一真实路径。
+        let invalidHelper = ProfileError("无法验证密码助手签名，请重新构建应用或使用手动认证。")
+        guard let resolved = realpath(executable.path, nil) else { throw invalidHelper }
+        defer { free(resolved) }
         var code: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(executable as CFURL, [], &code) == errSecSuccess,
-              let code, let hash = Self.codeHash(code) else {
-            throw ProfileError("无法验证密码助手签名，请重新构建应用或使用手动认证。")
-        }
+        guard let path = String(validatingUTF8: resolved),
+              SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess,
+              let code, let hash = Self.codeHash(code) else { throw invalidHelper }
+        self.executable = path
         executableHash = hash
         listener = nc2_auth_socket(socketPath, 1)
         guard listener >= 0 else { throw ProfileError("无法建立本机安全密码通道，请使用手动认证。") }

@@ -8,10 +8,10 @@ final class SSHReconnectPreflight: @unchecked Sendable {
     private var processID: pid_t = 0
     private var cancelled = false
 
-    func run(arguments: [String]) async throws {
+    func run(arguments: [String]) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                do { try self.check(arguments); continuation.resume() }
+                do { continuation.resume(returning: try self.check(arguments)) }
                 catch { continuation.resume(throwing: error) }
             }
         }
@@ -24,7 +24,7 @@ final class SSHReconnectPreflight: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func check(_ arguments: [String]) throws {
+    private func check(_ arguments: [String]) throws -> String {
         let pipe = Pipe(), null = FileHandle.nullDevice
         defer { try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close() }
         var attributes: posix_spawnattr_t?
@@ -91,11 +91,11 @@ final class SSHReconnectPreflight: @unchecked Sendable {
         guard exitInfo.si_code == CLD_EXITED, exitInfo.si_status == 0, let output = String(data: data, encoding: .utf8) else {
             throw ProfileError("无法确认 SSH 有效配置，请手动重新连接。")
         }
-        try Self.validate(output: output)
+        return try Self.validate(output: output)
     }
 
     // -G 不单独报告 Match。只接受有版本信息及完整关键字段的输出，无法识别时保留手动入口。
-    static func validate(output: String) throws {
+    static func validate(output: String) throws -> String {
         let invalid = ProfileError("无法确认 SSH 有效配置，请手动重新连接。")
         let lines = output.split(whereSeparator: \.isNewline)
         guard let first = lines.first, let version = first.range(of: "OpenSSH_"),
@@ -103,7 +103,8 @@ final class SSHReconnectPreflight: @unchecked Sendable {
               let major = Int(first[version.upperBound...].prefix(while: \.isNumber)), (8...10).contains(major) else {
             throw invalid
         }
-        var required: Set<String> = ["hostname", "user", "port", "controlmaster", "stricthostkeychecking", "batchmode"]
+        var hostname: String?
+        var required: Set<String> = ["user", "port", "controlmaster", "stricthostkeychecking", "batchmode"]
         for line in lines.dropFirst() {
             let fields = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
             guard let key = fields.first?.lowercased() else { continue }
@@ -114,6 +115,10 @@ final class SSHReconnectPreflight: @unchecked Sendable {
                 continue
             }
             let value = fields.count == 2 ? fields[1].trimmingCharacters(in: .whitespaces).lowercased() : ""
+            if key == "hostname" {
+                guard hostname == nil, !value.isEmpty else { throw invalid }
+                hostname = value
+            }
             if key == "proxyjump" || key == "proxycommand" {
                 guard value == "none" else {
                     throw ProfileError("此连接使用 SSH 代理或跳板，自动重连已停止；请手动重新连接以处理独立认证。")
@@ -127,6 +132,7 @@ final class SSHReconnectPreflight: @unchecked Sendable {
                 }
             }
         }
-        guard required.isEmpty else { throw invalid }
+        guard required.isEmpty, let hostname else { throw invalid }
+        return hostname
     }
 }

@@ -50,6 +50,8 @@ class BuildAppTests(unittest.TestCase):
         with zipfile.ZipFile(self.root / "dist/Nc2Shell.zip") as archive:
             self.assertIsNone(archive.testzip())
             info = plistlib.loads(archive.read("Nc2Shell.app/Contents/Info.plist"))
+            self.assertEqual(info.get("NSLocalNetworkUsageDescription"),
+                             "Nc2Shell 需要访问本地网络，以便连接局域网内的 SSH 服务器并进行文件传输。")
             self.assertRegex(info["CFBundleShortVersionString"], r"^[0-9]+\.[0-9]+\.[0-9]+$")
             self.assertRegex(info["CFBundleVersion"], r"^[0-9]+$")
             resources = "Nc2Shell.app/Contents/Resources/"

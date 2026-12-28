@@ -137,13 +137,15 @@ final class SessionTests: XCTestCase {
     @MainActor
     func testRefusedConnectionTransitionsToFailedAndCanRestart() async throws {
         let session = TerminalSession(profile: ConnectionProfile(name: "Test", host: "127.0.0.1", port: 1), environment: makeTestEnvironment()) { profile, path in
-            ["-F", "/dev/null", "-o", "IdentityAgent=none", "-o", "BatchMode=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: path))
+            ["-F", "/dev/null", "-o", "IdentityAgent=none", "-o", "IdentityFile=none", "-o", "BatchMode=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: path))
         }
         session.start()
         try await eventually { !session.isRunning }
         XCTAssertEqual(session.state, .failed)
+        XCTAssertTrue(session.statusText.contains("拒绝连接"), session.statusText)
         session.start()
         try await eventually { !session.isRunning }
         XCTAssertEqual(session.state, .failed)
+        XCTAssertTrue(session.statusText.contains("拒绝连接"), session.statusText)
     }
 }

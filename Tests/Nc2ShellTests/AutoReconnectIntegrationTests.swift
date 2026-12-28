@@ -4,7 +4,9 @@ import Nc2ShellCore
 
 final class AutoReconnectIntegrationTests: XCTestCase {
     @MainActor
-    private func connected(autoReconnect: Bool = true) async throws -> (TerminalSession, TransferRecoveryManager, URL, URL) {
+    private func connected(autoReconnect: Bool = true,
+                           localNetworkDenied: @escaping (String, Int) async -> Bool = SSHLocalNetwork.isDenied
+    ) async throws -> (TerminalSession, TransferRecoveryManager, URL, URL) {
         let fixture = try loopbackFixture()
         let root = URL(fileURLWithPath: fixture.directory).appendingPathComponent("reconnect-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -17,7 +19,8 @@ final class AutoReconnectIntegrationTests: XCTestCase {
         object["autoReconnect"] = autoReconnect
         let profile = try JSONDecoder().decode(ConnectionProfile.self, from: JSONSerialization.data(withJSONObject: object))
         let recovery = TransferRecoveryManager(store: .init(directoryURL: root.appendingPathComponent("recovery")))
-        let session = TerminalSession(profile: profile, environment: makeTestEnvironment(recovery: recovery)) { profile, control in
+        let session = TerminalSession(profile: profile, localNetworkDenied: localNetworkDenied,
+                                      environment: makeTestEnvironment(recovery: recovery)) { profile, control in
             ["-F", configuration.path, "-o", "UserKnownHostsFile=\(knownHosts.path)", "-o", "GlobalKnownHostsFile=/dev/null",
              "-o", "StrictHostKeyChecking=ask", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"] + (try SSHCommand.arguments(profile: profile, controlPath: control))
         }
@@ -76,9 +79,33 @@ final class AutoReconnectIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testConfirmedLocalNetworkDenialStopsBeforeAutomaticLoginAndAllowsManualRetry() async throws {
+        let (session, _, root, trigger) = try await connected(localNetworkDenied: { host, _ in
+            XCTAssertEqual(host, "127.0.0.1")
+            return true
+        })
+        defer { session.disconnect(); try? FileManager.default.removeItem(at: root) }
+        let original = session.runtime.process
+        let oldTerminal = session.terminal
+        try Data().write(to: trigger)
+        try await eventually { !session.isRunning }
+        XCTAssertEqual(session.state, .failed)
+        XCTAssertTrue(session.runtime.process === original)
+        XCTAssertTrue(session.terminal === oldTerminal)
+        XCTAssertTrue(session.statusText.contains("系统设置 → 隐私与安全性 → 本地网络"))
+        XCTAssertTrue(session.statusText.contains("重新连接"))
+        session.start()
+        try await eventually { session.state == .connected && session.files.canEnqueue }
+        XCTAssertFalse(session.runtime.process === original)
+    }
+
+    @MainActor
     func testAutomaticReconnectStopsBeforeLaunchingConfiguredProxy() async throws {
         for setting in ["ProxyJump password-test@127.0.0.1:1", "ProxyCommand /usr/bin/false", "Match exec \"/bin/test -t 2\"\n  ProxyCommand /usr/bin/false"] {
-            let (session, _, root, trigger) = try await connected()
+            let (session, _, root, trigger) = try await connected(localNetworkDenied: { _, _ in
+                XCTFail("代理或动态配置不能绕过 SSH 直接检查目标路径")
+                return false
+            })
             defer { session.disconnect(); try? FileManager.default.removeItem(at: root) }
             let original = session.runtime.process
             try Data("Host *\n  \(setting)\n".utf8).write(to: root.appendingPathComponent("ssh_config"))
@@ -183,6 +210,7 @@ final class AutoReconnectIntegrationTests: XCTestCase {
         XCTAssertEqual(session.state, .failed)
         XCTAssertFalse(session.runtime.process === original)
         XCTAssertTrue(output(session).contains("Host key verification failed"))
+        XCTAssertTrue(session.statusText.contains("主机密钥"), session.statusText)
         XCTAssertFalse(output(session).contains("continue connecting"))
     }
 
@@ -200,6 +228,7 @@ final class AutoReconnectIntegrationTests: XCTestCase {
         try await eventually { !session.isRunning }
         try await Task.sleep(nanoseconds: 3_200_000_000)
         XCTAssertEqual(session.state, .failed)
+        XCTAssertTrue(session.statusText.contains("认证失败"), session.statusText)
         XCTAssertTrue(session.runtime.process === original)
     }
 

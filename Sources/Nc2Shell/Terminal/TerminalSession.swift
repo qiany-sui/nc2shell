@@ -28,6 +28,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     }
 
     init(profile: ConnectionProfile, outputHasEnded: @escaping (LocalProcess) -> Bool = { $0.childfd < 0 },
+         localNetworkDenied: @escaping (String, Int) async -> Bool = SSHLocalNetwork.isDenied,
          askpassExecutable: URL? = nil, environment: SessionEnvironment,
          argumentBuilder: @escaping (ConnectionProfile, String) throws -> [String] = SSHCommand.arguments) {
         directoryBookmarks = environment.directoryBookmarks
@@ -36,7 +37,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         adapter = TerminalAdapter(follower: follower)
         runtime = SSHRuntime(profile: profile, authentication: environment.credentials.authentication(for: profile),
                              adapter: adapter, follower: follower, outputHasEnded: outputHasEnded,
-                             askpassExecutable: askpassExecutable, argumentBuilder: argumentBuilder)
+                             askpassExecutable: askpassExecutable, localNetworkDenied: localNetworkDenied, argumentBuilder: argumentBuilder)
         adapter.runtime = runtime
         observation = runtime.objectWillChange.merge(with: adapter.objectWillChange, follower.objectWillChange)
             .sink { [weak self] in self?.objectWillChange.send() }

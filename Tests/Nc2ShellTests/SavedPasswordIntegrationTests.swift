@@ -304,6 +304,8 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         let rejected = try XCTUnwrap(model.connect(profile))
         try await eventually { !rejected.isRunning }
         XCTAssertEqual(rejected.state, .failed)
+        XCTAssertTrue(rejected.statusText.contains("认证失败"), rejected.statusText)
+        XCTAssertTrue(rejected.statusText.contains("手动认证"), rejected.statusText)
         XCTAssertFalse(output(rejected).contains(incorrect))
         rejected.start(useRememberedPassword: false)
         try await eventually { self.output(rejected).contains("password:") }
@@ -542,6 +544,9 @@ final class SavedPasswordIntegrationTests: XCTestCase {
         let credentials = RejectReadCredentials()
         let profile = ConnectionProfile(name: "Test", host: "host", username: "nc", rememberPassword: true)
         let broker = try SSHPasswordBroker(directory: root, profile: profile, executable: executable, source: .keychain(credentials))
+        let resolved = try XCTUnwrap(realpath(executable.path, nil))
+        defer { free(resolved) }
+        XCTAssertEqual(broker.executable, String(cString: resolved))
         broker.start(sshPID: getpid())
         defer { broker.stop() }
         let process = Process(), output = Pipe()
